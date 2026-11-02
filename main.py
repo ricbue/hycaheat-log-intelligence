@@ -56,7 +56,8 @@ SERVICES = {
     "tco-frontend-prod": "hyboid",
     "tco-backend-prod": "hyboid",
 }
-LLM_BOTS = ["GPTBot", "ClaudeBot", "Googlebot", "CCBot", "PerplexityBot", "OAI-SearchBot", "Applebot", "Bytespider",
+# Claude-SearchBot = the crawler behind Claude's web search index.
+LLM_BOTS = ["GPTBot", "ClaudeBot", "Claude-SearchBot", "Googlebot", "CCBot", "PerplexityBot", "OAI-SearchBot", "Applebot", "Bytespider",
             # user-triggered AI fetchers — an AI product retrieving a page for a live answer
             "ChatGPT-User", "Claude-User", "Claude-Web", "GoogleAgent-URLContext", "Perplexity-User", "Meta-ExternalAgent", "DuckAssistBot"]
 # GEO files whose access we track per user agent (only served by the website)
