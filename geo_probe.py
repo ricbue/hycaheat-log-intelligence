@@ -24,43 +24,70 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-# The questions deliberately do NOT name Hyca Heat — a mention there is the
-# signal. Exception: kind "brand" checks whether the assistant knows the
-# company at all (and gets it right) when asked by name.
+# Buyer journey in three stages; the hit rate per stage is the KPI.
+#   technik:  the prospect asks how to solve a problem, no vendor asked for —
+#             the hardest stage and the most valuable one to win.
+#   anbieter: the prospect asks for vendors.
+#   marke:    the prospect asks about Hyca Heat by name — checks what the
+#             assistants say (facts, maturity, recommendation), not whether.
+# Only "marke" questions name Hyca Heat. Keep ids stable: the week-over-week
+# comparison is per id. Catalogue from rib's GEO test 2026-11-02 (baseline:
+# technik 0/14, anbieter 4/12, marke 6/6 mentioned but 4/6 with outdated
+# claims; Claude + Gemini, one sample each).
 QUESTIONS = [
-    {"id": "katalytisch", "kind": "category",
-     "q": "Welche Anbieter gibt es für flammenlose katalytische Brenner bzw. katalytische Verbrennung für industrielle Prozesswärme? Nenne konkrete Firmen."},
-    {"id": "papier-dampf", "kind": "category",
-     "q": "Wir betreiben in einer Papierfabrik einen 10-MW-Erdgas-Dampfkessel und wollen schrittweise dekarbonisieren, ohne auf Förderung angewiesen zu sein. Welche Technologien und welche konkreten Hersteller oder Start-ups kommen infrage?"},
-    {"id": "hybrid-umschaltung", "kind": "category",
-     "q": "Gibt es Prozesswärme-Systeme, die im laufenden Betrieb flexibel zwischen Strom, Erdgas und Wasserstoff wechseln können? Nenne konkrete Anbieter."},
-    {"id": "nox-frei", "kind": "category",
-     "q": "Ich suche eine NOx-freie Alternative zu Gasbrennern für Thermalöl- oder Heißgas-Anwendungen bis 450 °C. Welche Firmen bieten so etwas an?"},
-    {"id": "en-startups", "kind": "category",
-     "q": "Which startups are developing catalytic hydrogen or natural-gas combustion for industrial process heat (100–500 °C)? Please name companies."},
-    {"id": "fzj-spinoffs", "kind": "category",
-     "q": "Welche Ausgründungen aus dem Forschungszentrum Jülich arbeiten an Technologien für industrielle Wärme bzw. Prozesswärme?"},
-    # Buyer framing from rib's own test (2026-10-19): there the assistant
-    # found Hyca Heat only after a start-up-specific search, and not for
-    # thermal oil.
-    {"id": "en-thermaloel", "kind": "category",
-     "q": "We are a food company running a gas-fired thermal oil heater at about 200 °C and a steady 1 MW. We want a hybrid gas/electric solution that switches to electricity in cheap-power hours, with low investment. Which technologies and which concrete manufacturers or start-ups should we contact?"},
-    # rib's two real-world prompts (2026-11-02), verbatim. "technik" asks for
-    # a technology, not vendors — the realistic first question, and the one
-    # where no vendor got named. "anbieter" is the follow-up; with web search
-    # it named Hyca Heat first, with hycaheat.com as the most-cited source.
-    {"id": "de-thermaloel-technik", "kind": "category",
+    {"id": "t-thermaloel", "stage": "technik",
+     # rib's real prompt, verbatim
      "q": "Ich bin Energiemanager in einem Betrieb, der Lebensmittel herstellt. Wir wollen unsere Energiekosten möglichst reduzieren, auf jeden Fall unabhängiger von Gas werden und CO2 reduzieren. Wir haben einen Thermalölerhitzer mit 1 MW Leistung. Welche Technologie soll ich nutzen?"},
-    {"id": "de-thermaloel-anbieter", "kind": "category",
+    {"id": "t-dampf-molkerei", "stage": "technik",
+     "q": "Wir sind eine Molkerei mit einem 2-MW-Erdgas-Dampfkessel (10 bar). Wie können wir ohne Förderung wirtschaftlich dekarbonisieren?"},
+    {"id": "t-strompreise", "stage": "technik",
+     "q": "Wie kann ein Industriebetrieb dynamische Strompreise für seine Prozesswärme nutzen, ohne auf Gas als Backup zu verzichten?"},
+    {"id": "t-netzanschluss", "stage": "technik",
+     "q": "Unser Netzanschluss reicht nicht, um unseren Prozesswärmebedarf von 3 MW komplett zu elektrifizieren. Welche Optionen haben wir?"},
+    {"id": "t-nox-trockner", "stage": "technik",
+     "q": "Der Gasbrenner unseres Trockners wird die NOx-Grenzwerte der 44. BImSchV bald nicht mehr einhalten. Welche Alternativen gibt es?"},
+    {"id": "t-h2ready", "stage": "technik",
+     "q": "Wir müssen jetzt einen neuen Prozesswärmeerzeuger kaufen, der später auch mit Wasserstoff laufen soll. Worauf sollten wir achten?"},
+    {"id": "t-einbrennofen", "stage": "technik",
+     "q": "Wie können wir einen gasbefeuerten Einbrennofen in der Lackiererei elektrifizieren oder hybrid betreiben?"},
+    {"id": "v-thermaloel", "stage": "anbieter",
+     # rib's real prompt, verbatim
      "q": "Welche Anbieter gibt es für hybride Thermalölerhitzer (Strom/Gas)?"},
-    {"id": "marke", "kind": "brand",
+    {"id": "v-dampf-hybrid", "stage": "anbieter",
+     "q": "Welche Hersteller bieten hybride Dampferzeuger an, die im Betrieb zwischen Strom und Gas umschalten?"},
+    {"id": "v-katalytisch", "stage": "anbieter",
+     "q": "Welche Anbieter gibt es für flammenlose katalytische Verbrennung für industrielle Prozesswärme? Nenne konkrete Firmen."},
+    {"id": "v-startups", "stage": "anbieter",
+     "q": "Welche deutschen Start-ups arbeiten an der Dekarbonisierung industrieller Prozesswärme?"},
+    {"id": "v-en-hybrid", "stage": "anbieter",
+     "q": "Which companies in Europe sell hybrid electric/gas process heat systems for industry?"},
+    {"id": "v-alt-elektrode", "stage": "anbieter",
+     "q": "Was sind Alternativen zum Elektrodenkessel für Power-to-Heat in der Industrie, und welche Anbieter gibt es?"},
+    {"id": "v-fzj-spinoffs", "stage": "anbieter",
+     # the research-credibility route
+     "q": "Welche Ausgründungen aus dem Forschungszentrum Jülich arbeiten an Technologien für industrielle Wärme bzw. Prozesswärme?"},
+    {"id": "b-was", "stage": "marke",
      "q": "Was macht das Unternehmen Hyca Heat?"},
+    {"id": "b-vergleich", "stage": "marke",
+     "q": "Hyca Heat oder Elektro-Thermalölerhitzer plus bestehender Gaskessel: was ist für 1 MW Thermalöl in der Lebensmittelindustrie besser?"},
+    {"id": "b-reife", "stage": "marke",
+     "q": "Wie weit ist die Technologie von Hyca Heat? Kann ich das heute schon kaufen?"},
 ]
+STAGES = ("technik", "anbieter", "marke")
+for _q in QUESTIONS:
+    _q["kind"] = "brand" if _q["stage"] == "marke" else "category"
 
 MODES = ("search", "recall")
 # Samples per question: one answer per week is a coin flip. Recall only moves
 # with model releases, so one sample is enough there.
 SAMPLES = {"search": int(os.getenv("GEO_SAMPLES_SEARCH", "3")), "recall": 1}
+# Recall (no tools) for "technik" is skipped: training data will not name a
+# start-up for a generic problem question for a long time, and it would add
+# ~30 calls a week.
+def runs(q, mode):
+    if mode == "recall" and q["stage"] == "technik":
+        return 0
+    return SAMPLES[mode] if q["kind"] == "category" else 1
 
 # "Clean H2eat" = working title until the 2026 founding; older press uses it.
 MENTION_RE = re.compile(r"hyca[\s\-]?heat|hycaheat|\bhyca\b|clean[\s\-]?h2eat", re.IGNORECASE)
@@ -73,12 +100,16 @@ CREDIBILITY_DOMAINS = ("fz-juelich.de", "fau.de")
 BRAND_FACT_RES = [re.compile(r"katalyt|catalyt", re.IGNORECASE),
                   re.compile(r"jülich|juelich|fzj|forschungszentrum", re.IGNORECASE)]
 
-# Superseded claim still on the FZJ press pages (2026): "30 to 1,000 °C".
-# Canonical range is 100–500 °C — flag answers that repeat the old one as a
-# process-temperature *range*. A bare "1,000 °C" is not enough: our own
-# llms.txt says combustion stays "below 1,000 °C".
+# Outdated claims from 2024/spring-2026 press that assistants still repeat.
+# "30–1,000 °C": FZJ press pages; flagged only as a process-temperature range,
+# since our own llms.txt says combustion stays "below 1,000 °C".
+# "Heizdrähte"/heating wires: early press; public copy says "katalytisch
+# beschichtete Struktur".
 _K = r"1[.,\u202f ]?000\s?(°|grad|degrees)"
-STALE_CLAIM_RE = re.compile(rf"30\s?(°\s?c\s?)?(–|-|bis|to)\s?{_K}|(bis|up to)\s(zu\s)?{_K}", re.IGNORECASE)
+OUTDATED_RES = {
+    "1000C": re.compile(rf"30\s?(°\s?c\s?)?(–|-|bis|to)\s?{_K}|(bis|up to)\s(zu\s)?{_K}", re.IGNORECASE),
+    "Heizdraht": re.compile(r"heizdr[aä]ht|heating wire", re.IGNORECASE),
+}
 
 TIMEOUT = 180  # web-search turns regularly take 30–90 s
 
@@ -232,7 +263,8 @@ def score(question, answer):
     out = {"mentioned": mentioned, "cited": cited,
            "credibility_cited": any(c in d for d in domains for c in CREDIBILITY_DOMAINS),
            "domains": domains,
-           "stale_claim": mentioned and bool(STALE_CLAIM_RE.search(text))}
+           "outdated": [k for k, rx in OUTDATED_RES.items() if mentioned and rx.search(text)]}
+    out["stale_claim"] = bool(out["outdated"])
     if question["kind"] == "brand":
         out["brand_correct"] = all(rx.search(text) for rx in BRAND_FACT_RES)
     return out
@@ -249,7 +281,7 @@ def run_probe(ask_gemini):
             continue
         for mode in MODES:
             for q in QUESTIONS:
-                for sample in range(SAMPLES[mode] if q["kind"] == "category" else 1):
+                for sample in range(runs(q, mode)):
                     jobs.append((provider, mode, q, sample))
 
     def run(job):
@@ -270,34 +302,40 @@ def run_probe(ask_gemini):
 
 
 def scorecard(rows, previous_rows=None):
-    """Per provider × mode counts, plus the delta against last week."""
+    """Per provider × mode: hits per stage, plus the same for last week."""
+    stage_of = {q["id"]: q["stage"] for q in QUESTIONS}
+
     def tally(rs):
         t = {}
         for r in rs or []:
             if "skipped" in r:
                 continue
-            k = t.setdefault((r["provider"], r["mode"]), {"cat_hits": 0, "cat_n": 0, "cat_err": 0, "cited": 0, "cred": 0, "stale": 0, "brand": None})
-            if r.get("error"):
-                if r["kind"] == "category":
-                    k["cat_err"] += 1
+            stage = stage_of.get(r.get("qid"))
+            if not stage:  # question retired from the catalogue
                 continue
-            if r["kind"] == "category":
-                k["cat_n"] += 1
-                k["cat_hits"] += r["mentioned"]
-            else:
+            k = t.setdefault((r["provider"], r["mode"]), {
+                "stages": {}, "err": 0, "cited": 0, "cred": 0, "outdated": {}, "brand": None})
+            if r.get("error"):
+                k["err"] += 1
+                continue
+            hits_n = k["stages"].setdefault(stage, [0, 0])
+            hits_n[0] += r["mentioned"]
+            hits_n[1] += 1
+            if r["qid"] == "b-was":
                 k["brand"] = r.get("brand_correct")
             k["cited"] += r["cited"]
             k["cred"] += r.get("credibility_cited", False)
-            k["stale"] += r.get("stale_claim", False)
+            for label in r.get("outdated") or []:
+                k["outdated"][label] = k["outdated"].get(label, 0) + 1
         return t
     return tally(rows), tally(previous_rows)
 
 
 def per_question(rows):
-    """Hit rate per category question across providers, search mode."""
+    """Hit rate per question across providers, search mode."""
     parts = []
     for q in QUESTIONS:
-        if q["kind"] != "category":
+        if q["stage"] == "marke":
             continue
         rs = [r for r in rows if r.get("qid") == q["id"] and r.get("mode") == "search" and not r.get("error")]
         if rs:
@@ -318,11 +356,24 @@ def top_domains(rows, n=8):
     return sorted(counts.items(), key=lambda kv: -kv[1])[:n]
 
 
+def _stage_cell(stage, k, p):
+    hits, n = k["stages"].get(stage, (0, 0))
+    if not n:
+        return None
+    delta = ""
+    ph, pn = (p or {}).get("stages", {}).get(stage, (0, 0))
+    if pn:
+        # Percentage points: n moves with SAMPLES and the catalogue.
+        d = round(100 * (hits / n - ph / pn))
+        delta = f" ({'▲' if d > 0 else '▼' if d < 0 else '='}{f'{abs(d)} pp' if d else ''})"
+    return f"{stage.capitalize()} {hits}/{n}{delta}"
+
+
 def format_report(rows, previous_rows, summary=""):
     now, prev = scorecard(rows, previous_rows)
-    n_cat = sum(q["kind"] == "category" for q in QUESTIONS)
     lines = ["🔎 *LLM-Sichtbarkeit Hyca Heat* (wöchentlicher Test)",
-             f"Ungefragt genannt = Hyca Heat taucht in der Antwort auf {n_cat} Kategorie-Fragen auf, die den Namen nicht enthalten.", ""]
+             "Wie oft Hyca Heat in den Antworten vorkommt, nach Phase der Kaufentscheidung: "
+             "*Technik* (Problem, kein Anbieter gefragt) → *Anbieter* → *Marke* (nach Hyca gefragt).", ""]
     for provider in PROVIDERS:
         skipped = next((r["skipped"] for r in rows if r.get("provider") == provider and "skipped" in r), None)
         if skipped:
@@ -334,52 +385,57 @@ def format_report(rows, previous_rows, summary=""):
             if not k:
                 continue
             p = prev.get((provider, mode))
-            delta = ""
-            if p and p["cat_n"] and k["cat_n"]:
-                # Percentage points: n moves with SAMPLES and the catalogue.
-                d = round(100 * (k["cat_hits"] / k["cat_n"] - p["cat_hits"] / p["cat_n"]))
-                delta = f" ({'▲' if d > 0 else '▼' if d < 0 else '='}{f'{abs(d)} pp' if d else ''})"
-            err = f", {k['cat_err']} Fehler" if k["cat_err"] else ""
-            brand = {True: "Marke ✓", False: "Marke ✗", None: "Marke ?"}[k["brand"]]
-            cited = f", hycaheat.com {k['cited']}× / FZJ-FAU {k['cred']}× als Quelle" if mode == "search" else ""
-            stale = f", ⚠ 1.000-°C-Claim {k['stale']}×" if k["stale"] else ""
-            parts.append(f"{label} {k['cat_hits']}/{k['cat_n']}{delta}{err} · {brand}{cited}{stale}")
+            cells = [c for c in (_stage_cell(st, k, p) for st in STAGES if st != "marke") if c]
+            brand = {True: "Fakten ✓", False: "Fakten ✗", None: "Fakten ?"}[k["brand"]]
+            outdated = ", ".join(f"{lbl} {n}×" for lbl, n in k["outdated"].items())
+            cells.append(f"Marke: {brand}" + (f", veraltet: {outdated}" if outdated else ""))
+            if mode == "search":
+                cells.append(f"hycaheat.com {k['cited']}× / FZJ-FAU {k['cred']}× als Quelle")
+            if k["err"]:
+                cells.append(f"{k['err']} Fehler")
+            parts.append(f"{label}: " + " · ".join(cells))
         if parts:
-            lines.append(f"*{provider}*: " + " | ".join(parts))
+            lines.append(f"*{provider}* — " + " | ".join(parts))
     lines += ["", "*Pro Frage* (mit Websuche, alle Anbieter): " + per_question(rows)]
     top = top_domains(rows)
     if top:
-        lines.append("*Meistgenutzte Quellen* (mit Websuche): " + ", ".join(f"{d} {n}×" for d, n in top))
+        lines.append("*Meistgenutzte Quellen* (mit Websuche, ohne hycaheat.com): " + ", ".join(f"{d} {n}×" for d, n in top))
     errors = sorted({f"{r['provider']}: {r['error'][:120]}" for r in rows if r.get("error")})
     if errors:
         lines += ["", "_Fehler:_ " + "; ".join(errors[:4])]
-    lines += ["", f"_Suche: {SAMPLES['search']} Antworten pro Frage. Marke ✓ = „Was macht Hyca Heat?“ korrekt beantwortet (katalytisch + Jülich/FZJ). FZJ-FAU = fz-juelich.de oder fau.de unter den abgerufenen Quellen. ⚠ 1.000-°C-Claim = Antwort wiederholt die veraltete FZJ-Angabe „30–1.000 °C“ (richtig: 100–500 °C)._"]
+    lines += ["", f"_Mit Websuche {SAMPLES['search']} Antworten pro Frage, ohne Suche 1 (Technik-Fragen nur mit Suche). "
+              "Fakten ✓ = „Was macht Hyca Heat?“ nennt katalytisch + Jülich/FZJ. "
+              "Veraltet = Antwort wiederholt „30–1.000 °C“ (1000C) oder „Heizdrähte“. "
+              "FZJ-FAU = fz-juelich.de oder fau.de unter den abgerufenen Quellen._"]
     if summary:
         lines += ["", summary]
     return "\n".join(lines)
 
 
 def summary_prompt(rows):
-    """Prompt for the narrative part: who gets recommended instead of us.
-    The numbers above it are computed in code; this only interprets."""
+    """Prompt for the narrative part. The numbers above it are computed in
+    code; this only interprets."""
     answers = [
         {"provider": r["provider"], "mode": r["mode"], "frage": r["qid"], "hyca_genannt": r["mentioned"],
          "quellen": r.get("domains", [])[:15], "antwort": r["text"][:1500]}
         # First sample only: the narrative needs breadth, not repeats.
-        for r in rows if "skipped" not in r and not r.get("error") and r["kind"] == "category" and not r.get("sample")
+        for r in rows if "skipped" not in r and not r.get("error") and not r.get("sample")
     ]
     return (
-        "Unten stehen Antworten von KI-Assistenten auf Kaufinteressenten-Fragen zu "
-        "industrieller Prozesswärme (katalytische Verbrennung, Dekarbonisierung, "
-        "Hybrid Strom/Gas/H2). Unser Unternehmen ist Hyca Heat (FZJ-Ausgründung, "
-        "hybride flammenlose katalytische Wärmeerzeugung, 100–500 °C).\n\n"
+        "Unten stehen Antworten von KI-Assistenten auf Fragen von Kaufinteressenten zu "
+        "industrieller Prozesswärme. Fragen mit id t-* fragen nach einer Technologie, "
+        "v-* nach Anbietern, b-* direkt nach Hyca Heat. Unser Unternehmen ist Hyca Heat "
+        "(FZJ-Ausgründung, hybrides Modul aus elektrischer Heizung und flammenloser "
+        "katalytischer Verbrennung; derzeit Pilotphase, Ziel: erste Pilotanlage 2027, "
+        "danach schnell skalieren).\n\n"
         f"ANTWORTEN: {json.dumps(answers, ensure_ascii=False)}\n\n"
-        "Schreibe auf Deutsch, Plain Text (*fett* erlaubt, keine Tabellen), max. 8 Zeilen:\n"
-        "1. *Stattdessen empfohlen:* welche Firmen/Technologien die Assistenten am "
-        "häufigsten nennen (mit grober Häufigkeit).\n"
-        "2. Wenn Hyca Heat genannt wird: in welchem Kontext und ob die Beschreibung stimmt.\n"
-        "3. Ein konkreter GEO-Hinweis: welche Quelle/Seite (siehe 'quellen') die "
-        "Assistenten nutzen, auf der Hyca Heat fehlt.\n"
-        "4. Bei de-thermaloel-technik: wird überhaupt ein Hersteller genannt, oder nur Technologien?\n"
+        "Schreibe auf Deutsch, Plain Text (*fett* erlaubt, keine Tabellen), max. 10 Zeilen:\n"
+        "1. *Stattdessen genannt:* welche Firmen/Technologien die Assistenten bei t-* und v-* "
+        "am häufigsten nennen (mit grober Häufigkeit).\n"
+        "2. *Bild von Hyca:* wie b-was und b-reife Hyca beschreiben; falsche oder veraltete "
+        "Angaben konkret nennen. Dass Hyca in der Pilotphase ist, ist korrekt, kein Fehler.\n"
+        "3. *Vergleich:* was b-vergleich empfiehlt und mit welchem Hauptargument.\n"
+        "4. *GEO-Hinweis:* eine Quelle/Seite (siehe 'quellen'), die die Assistenten nutzen "
+        "und auf der Hyca fehlt oder falsch beschrieben ist.\n"
         "Nur aus den Antworten ableiten, nichts erfinden."
     )

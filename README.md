@@ -47,22 +47,32 @@ alerting — and is written to be shareable on its own.
 
 Server logs show whether AI crawlers *fetch* hycaheat.com; they cannot show
 whether assistants *recommend* Hyca Heat. `geo_probe.py` asks ChatGPT,
-Claude, Gemini and Grok (via their APIs) nine buyer-style category questions
-that do **not** name Hyca Heat, plus one brand question ("Was macht Hyca
-Heat?"), each twice: with the provider's web search and without tools
-(training-data recall only). Scheduler job `log-intelligence-geo` runs it
-Mondays 06:30 Berlin (`{"mode": "geo"}`), 30 min before the log digest.
+Claude, Gemini and Grok (via their APIs) 17 prospect questions along the
+buyer journey and reports the hit rate per stage:
 
-- Scoring is deterministic: regex for "Hyca Heat" in the answer, hycaheat.com
-  among the cited/retrieved sources, and for the brand question both
-  "katalytisch" and "Jülich/FZJ" in the answer. Gemini only writes the short
-  "who gets recommended instead" narrative under the numbers.
-- Two questions are rib's real prompts verbatim (`de-thermaloel-technik`:
-  "which technology?", no vendors asked; `de-thermaloel-anbieter`: "which
-  vendors?"). The gap between them is the core GEO question: Hyca gets named
-  when vendors are asked for, not yet when a technology is.
-- With web search each category question is asked 3× (`GEO_SAMPLES_SEARCH`)
-  and the hit rate is reported; deltas are in percentage points.
+- **Technik** (7): a problem, no vendor asked for ("1 MW Thermalöl, welche
+  Technologie?", "Netzanschluss reicht nicht", "NOx-Grenzwerte Trockner" …).
+  The hardest stage and the one worth most.
+- **Anbieter** (7): which vendors offer hybrid thermal oil heaters, hybrid
+  steam generators, catalytic combustion, alternatives to electrode boilers …
+- **Marke** (3): asked about Hyca Heat by name: what it does, Hyca vs.
+  electric heater plus existing gas boiler, maturity. Checks *what* is said:
+  core facts (catalytic + FZJ), outdated claims ("30–1,000 °C",
+  "Heizdrähte"), and (in the Gemini summary) what the comparison recommends.
+
+Baseline 2026-11-02 (Claude + Gemini, one sample): Technik 0/14, Anbieter
+4/12, Marke 6/6 mentioned but 4/6 with outdated claims. Two questions are
+rib's real prompts verbatim (`t-thermaloel`, `v-thermaloel`).
+
+Scheduler job `log-intelligence-geo` runs it Mondays 06:30 Berlin
+(`{"mode": "geo"}`), 30 min before the log digest.
+
+- Scoring is deterministic (regex on the answer, domain match on the
+  sources). Gemini only writes the short narrative under the numbers.
+- With web search each Technik/Anbieter question is asked 3×
+  (`GEO_SAMPLES_SEARCH`), without tools once (Technik skipped: training data
+  won't name a start-up for a generic question). ~55 calls per provider and
+  week. Deltas are in percentage points per stage.
 - Sources: every retrieved domain is stored per answer; the report lists the
   most-used third-party domains and how often fz-juelich.de / fau.de were
   retrieved (the research-credibility route).

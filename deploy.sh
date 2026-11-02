@@ -106,7 +106,7 @@ EOF
         --http-method=POST --message-body="$WEEKLY_BODY" \
         --update-headers "Content-Type=application/json"
     echo "⏰ Creating weekly LLM-visibility probe job (Monday 06:30 Berlin)..."
-    # The probe runs ~56 provider calls with web search; give the attempt
+    # The probe runs ~220 provider calls (~55 per provider); give the attempt
     # far more than the 180 s default deadline.
     GEO_BODY="{\"token\": \"$ANALYZE_TOKEN\", \"mode\": \"geo\"}"
     gcloud scheduler jobs create http log-intelligence-geo \
