@@ -1,7 +1,7 @@
 # Log Intelligence for Hyca Heat
 
-Automated monitoring and analysis of the Cloud Run request logs using the
-Claude API — plus an interactive Google Chat bot to ask questions about the
+Automated monitoring and analysis of the Cloud Run request logs using
+Gemini on Vertex AI — plus an interactive Google Chat bot to ask questions about the
 logs. Monitored services: hycaheat-website-prod and
 hycaheat-configurator-prod (project premium-gear-486210-f2) plus the TCO
 simulator tco.hyca.app (tco-frontend-prod / tco-backend-prod, read
@@ -23,7 +23,7 @@ alerting — and is written to be shareable on its own.
   (persisted in the GCS state; unlike baselines, never rewritten by the
   model — e.g. the known-benign list of scanner patterns),
   `/analyze` triggers the Scheduler job (report arrives via webhook),
-  `/status` shows cursors and instruction counts without a Claude call.
+  `/status` shows cursors and instruction counts without a Gemini call.
 - **Hourly anomaly checks:** Cloud Scheduler run per service; posts to
   Google Chat ONLY when immediate action is required (service down,
   sustained user-facing 5xx, an attack actually succeeding). Everything
@@ -43,6 +43,43 @@ alerting — and is written to be shareable on its own.
   `gs://<bucket>/intelligence_state.json` — Cloud Function filesystems are
   ephemeral.
 
+## Weekly LLM-visibility probe (GEO)
+
+Server logs show whether AI crawlers *fetch* hycaheat.com; they cannot show
+whether assistants *recommend* Hyca Heat. `geo_probe.py` asks ChatGPT,
+Claude, Gemini and Grok (via their APIs) six buyer-style category questions
+that do **not** name Hyca Heat, plus one brand question ("Was macht Hyca
+Heat?"), each twice: with the provider's web search and without tools
+(training-data recall only). Scheduler job `log-intelligence-geo` runs it
+Mondays 06:30 Berlin (`{"mode": "geo"}`), 30 min before the log digest.
+
+- Scoring is deterministic: regex for "Hyca Heat" in the answer, hycaheat.com
+  among the cited/retrieved sources, and for the brand question both
+  "katalytisch" and "Jülich/FZJ" in the answer. Gemini only writes the short
+  "who gets recommended instead" narrative under the numbers.
+- Every answer is archived to `gs://<bucket>/geo/YYYY-MM-DD.json` (kept
+  forever) — read it to see *what* each assistant says about the category.
+- One sample per question per week is noisy — read trends over weeks.
+  "Ohne Suche" only moves with new model releases (months); "mit Websuche"
+  is what GEO work on the site and on third-party pages can move.
+- API answers approximate, but are not identical to, the consumer apps
+  (different system prompts, memory, personalization).
+
+Keys (Secret Manager in the main project; a missing secret skips that provider):
+
+```bash
+printf %s "$KEY" | gcloud secrets create geo-openai-api-key    --project=premium-gear-486210-f2 --data-file=-
+printf %s "$KEY" | gcloud secrets create geo-anthropic-api-key --project=premium-gear-486210-f2 --data-file=-
+printf %s "$KEY" | gcloud secrets create geo-xai-api-key       --project=premium-gear-486210-f2 --data-file=-
+./deploy.sh --setup && ./deploy.sh   # IAM binding + job, then deploy with --set-secrets
+gcloud scheduler jobs run log-intelligence-geo --project=premium-gear-486210-f2 --location=europe-west3
+```
+
+Model overrides: `GEO_OPENAI_MODEL` (default `gpt-5.5`), `GEO_CLAUDE_MODEL`
+(`claude-opus-5-5`), `GEO_GROK_MODEL` (`grok-4.5`), `GEO_GEMINI_MODEL`
+(defaults to `VERTEX_MODEL`). Edit `QUESTIONS` in `geo_probe.py` to change
+the catalogue — keep ids stable, the week-over-week delta is per provider/mode.
+
 ## Deployment
 
 ```bash
@@ -56,9 +93,20 @@ alerting — and is written to be shareable on its own.
 Secrets live in a local `.env` (gitignored, see `.env` keys below) — never in
 the scripts; GitHub push protection blocks pushes containing keys.
 
+Inference needs no key at all: the function calls Vertex AI as its own service
+account via ADC, so there is nothing to store in the function config or rotate
+at offboarding. `./deploy.sh --setup` enables `aiplatform.googleapis.com` and
+grants that service account `roles/aiplatform.user`; without both, every
+Gemini call returns 403.
+
 ### Environment variables
 
-- `CLAUDE_API_KEY` — Anthropic API key
+- `VERTEX_LOCATION` — Vertex AI location (default `global`). `global` maximises
+  model availability but routes prompts anywhere in the world; the prompts
+  contain request logs (IPs, URLs, user agents), so set an EU region such as
+  `europe-west4` to keep that data in the EU — provided the model is served
+  there. Check with `gcloud ai models list --region=<region>`.
+- `VERTEX_MODEL` — model id (default `gemini-3.8-flash`)
 - `CHAT_WEBHOOK_URL` — Google Chat incoming webhook (scheduled reports)
 - `ANALYZE_TOKEN` — shared secret for the Scheduler trigger (`openssl rand -hex 24`)
 - `STATE_BUCKET` — GCS bucket for state + log archive (default: `<project>-log-intelligence-state`)

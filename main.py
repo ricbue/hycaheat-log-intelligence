@@ -6,15 +6,32 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import requests
+import google.auth
 from google.auth.transport import requests as google_auth_requests
 from google.cloud import logging as cloud_logging
 from google.cloud import storage
 from google.oauth2 import id_token
 import functions_framework
 
+import geo_probe
+
 # Configuration
 PROJECT_ID = os.getenv("PROJECT_ID", "premium-gear-486210-f2")
-CLAUDE_API_KEY = os.getenv("CLAUDE_API_KEY")
+# Vertex AI. The function's own service account authenticates via ADC, so
+# there is no API key to store in the function config, rotate or leak, and
+# inference bills to this project instead of a separate Anthropic account.
+VERTEX_PROJECT = os.getenv("VERTEX_PROJECT", PROJECT_ID)
+# "global" maximises model availability but routes and processes the prompt
+# anywhere in the world. These prompts contain request logs — IPs, URLs, user
+# agents — so set VERTEX_LOCATION to an EU region to keep them in the EU, at
+# the cost of depending on the model being served there. See README.
+VERTEX_LOCATION = os.getenv("VERTEX_LOCATION", "global")
+VERTEX_MODEL = os.getenv("VERTEX_MODEL", "gemini-3.8-flash")
+_VERTEX_HOST = "aiplatform.googleapis.com" if VERTEX_LOCATION == "global" else f"{VERTEX_LOCATION}-aiplatform.googleapis.com"
+VERTEX_URL = (
+    f"https://{_VERTEX_HOST}/v1/projects/{VERTEX_PROJECT}/locations/{VERTEX_LOCATION}"
+    f"/publishers/google/models/{VERTEX_MODEL}:generateContent"
+)
 CHAT_WEBHOOK_URL = os.getenv("CHAT_WEBHOOK_URL")
 STATE_BUCKET = os.getenv("STATE_BUCKET", f"{PROJECT_ID}-log-intelligence-state")
 STATE_FILE = "intelligence_state.json"
@@ -219,7 +236,57 @@ def load_recent_digests(n=2):
         print(f"Error loading digests: {e}")
     return out
 
-def analyze_with_claude(service_name, processed_logs, stats, service_state, user_message=None):
+_vertex_session = None
+
+def vertex_session():
+    """One AuthorizedSession per instance — it refreshes the SA token itself."""
+    global _vertex_session
+    if _vertex_session is None:
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        _vertex_session = google_auth_requests.AuthorizedSession(credentials)
+    return _vertex_session
+
+def call_gemini(prompt, max_output_tokens=8192, response_schema=None):
+    """One Vertex generateContent call. Returns (text, diagnostics).
+
+    maxOutputTokens is a combined ceiling over the model's thinking tokens and
+    the visible answer, so too small a budget yields finishReason MAX_TOKENS
+    and an EMPTY text part rather than a truncated one — the same failure that
+    used to surface as the "Keine Antwort" fallback on Claude. 8192 leaves
+    room for both; do not lower it without checking usageMetadata.
+
+    thinkingConfig is deliberately not set: the model default is fine here and
+    an unknown field makes Vertex reject the whole request. Tune it only after
+    verifying the field name against a live call.
+
+    Returns the text empty rather than raising — every caller degrades safely
+    (fail closed) and logs `diagnostics`, which carries the finish reason and
+    the error body that explain an empty answer.
+    """
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": max_output_tokens},
+    }
+    if response_schema:
+        # Structured output: the response is valid JSON matching this schema,
+        # so there is no text parsing and no fail-open fallback.
+        body["generationConfig"]["responseMimeType"] = "application/json"
+        body["generationConfig"]["responseSchema"] = response_schema
+    try:
+        response = vertex_session().post(VERTEX_URL, json=body, timeout=120)
+        res_json = response.json()
+    except Exception as e:
+        return "", f"request failed: {e}"
+    candidate = (res_json.get("candidates") or [{}])[0]
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text = "".join(part["text"] for part in parts if "text" in part)
+    diagnostics = (
+        f"status={response.status_code} finishReason={candidate.get('finishReason')} "
+        f"error={res_json.get('error')} usage={res_json.get('usageMetadata')}"
+    )
+    return text, diagnostics
+
+def analyze_with_gemini(service_name, processed_logs, stats, service_state, user_message=None):
     mode = f"CHAT MODE. User said: '{user_message}'" if user_message else "SCHEDULED MODE. Perform anomaly check."
     prompt = f"""
     Analyze logs for '{service_name}'. 
@@ -257,41 +324,25 @@ def analyze_with_claude(service_name, processed_logs, stats, service_state, user
        numbering — the alerting rules live in this prompt, not in the
        baseline.
     """
-    headers = {"x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    data = {
-        "model": "claude-sonnet-5",
-        # 8192: adaptive thinking (default on this model) plus report and a
-        # growing baseline share this budget — 2048 truncated the JSON mid-string.
-        "max_tokens": 8192,
-        # Structured output: the API guarantees the response is valid JSON
-        # matching this schema — no text parsing, no fail-open fallback.
-        "output_config": {
-            "format": {
-                "type": "json_schema",
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "noteworthy": {"type": "boolean", "description": "True only if immediate human action is required (service down, sustained user-facing 5xx, attack actually succeeding)"},
-                        "report": {"type": "string", "description": "Report/response for Google Chat. Answer the user directly if they asked."},
-                        "updated_baseline": {"type": "string", "description": "Updated baseline summary — compact facts only, max ~1500 characters"},
-                    },
-                    "required": ["noteworthy", "report", "updated_baseline"],
-                    "additionalProperties": False,
-                },
-            }
+    schema = {
+        "type": "object",
+        "properties": {
+            "noteworthy": {"type": "boolean", "description": "True only if immediate human action is required (service down, sustained user-facing 5xx, attack actually succeeding)"},
+            "report": {"type": "string", "description": "Report/response for Google Chat. Answer the user directly if they asked."},
+            "updated_baseline": {"type": "string", "description": "Updated baseline summary — compact facts only, max ~1500 characters"},
         },
-        "messages": [{"role": "user", "content": prompt}],
+        "required": ["noteworthy", "report", "updated_baseline"],
+        # No additionalProperties here: Gemini's responseSchema accepts only a
+        # subset of JSON Schema and rejects that keyword outright.
     }
-    response = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=data)
-    res_json = response.json()
-    full_text = "".join(b["text"] for b in res_json.get("content", []) if b["type"] == "text")
+    full_text, diagnostics = call_gemini(prompt, response_schema=schema)
     try:
         result = json.loads(full_text)
         return bool(result["noteworthy"]), result["report"], result["updated_baseline"]
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         # Fail closed: severe-only alert channel — never spam the space on a
         # parse failure; keep the old baseline so nothing is lost.
-        print(f"Unexpected Claude response for {service_name}: {e} | stop_reason={res_json.get('stop_reason')} error={res_json.get('error')} | {full_text[:300]}")
+        print(f"Unexpected Gemini response for {service_name}: {e} | {diagnostics} | {full_text[:300]}")
         return False, full_text, service_state['baseline_summary']
 
 def collect_weekly_stats(service_name, days=7):
@@ -359,12 +410,12 @@ def weekly_digest(state):
         "GoogleAgent-URLContext, ChatGPT-User …) klar von SEO-Scannern und "
         "Monitoring-Tools (BuiltWith, TheWebReport, PTST, curl …) trennen."
     )
-    headers = {"x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    # 8192: adaptive thinking shares the budget with the digest text — see
-    # the same fix in analyze_with_claude/answer_chat.
-    data = {"model": "claude-sonnet-5", "max_tokens": 8192, "messages": [{"role": "user", "content": prompt}]}
-    response = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=data)
-    digest = "".join(b["text"] for b in response.json().get("content", []) if b["type"] == "text")
+    digest, diagnostics = call_gemini(prompt)
+    if not digest:
+        # Posting the header with an empty body is worse than staying quiet:
+        # it reads as "nothing happened this week" instead of "the call failed".
+        print(f"Empty weekly digest, nothing posted: {diagnostics}")
+        return
     requests.post(CHAT_WEBHOOK_URL, json={"text": "📊 *Wochenübersicht Logs*\n\n" + digest})
     # Keep the digest beyond the Chat scroll-back: the raw-log archive
     # rotates after 90 days, so these are the long-term trend record. The
@@ -379,8 +430,47 @@ def weekly_digest(state):
     except Exception as e:
         print(f"Error archiving weekly digest: {e}")
 
+def geo_report():
+    """Weekly LLM-visibility probe (see geo_probe.py): ask ChatGPT, Claude,
+    Gemini and Grok category questions, score Hyca-Heat mentions in code,
+    post the scorecard and archive every answer to geo/YYYY-MM-DD.json."""
+    gemini_url = VERTEX_URL.replace(f"/models/{VERTEX_MODEL}:", f"/models/{os.getenv('GEO_GEMINI_MODEL', VERTEX_MODEL)}:")
+    rows = geo_probe.run_probe(geo_probe.make_ask_gemini(vertex_session(), gemini_url))
+
+    previous = None
+    bucket = None
+    try:
+        bucket = storage.Client(project=PROJECT_ID).lookup_bucket(STATE_BUCKET)
+        if bucket:
+            blobs = sorted(bucket.list_blobs(prefix="geo/"), key=lambda b: b.name)
+            if blobs:
+                previous = json.loads(blobs[-1].download_as_text()).get("rows")
+    except Exception as e:
+        print(f"Error loading previous GEO probe: {e}")
+
+    # Narrative only; the counts in the report come from code. Empty on
+    # failure — the scorecard is posted either way.
+    summary, diagnostics = call_gemini(geo_probe.summary_prompt(rows))
+    if not summary:
+        print(f"Empty GEO summary: {diagnostics}")
+    requests.post(CHAT_WEBHOOK_URL, json={"text": geo_probe.format_report(rows, previous, summary)})
+
+    # Kept forever (lifecycle rule only matches logs/): full answers are the
+    # record of what each assistant said about the category week by week.
+    try:
+        if bucket:
+            path = f"geo/{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.json"
+            bucket.blob(path).upload_from_string(
+                json.dumps({"models": {"ChatGPT": geo_probe.OPENAI_MODEL, "Claude": geo_probe.CLAUDE_MODEL,
+                                       "Grok": geo_probe.GROK_MODEL, "Gemini": gemini_url.rsplit("/", 1)[1].split(":")[0]},
+                            "rows": rows, "summary": summary}, ensure_ascii=False, indent=1),
+                content_type="application/json")
+            print(f"Archived GEO probe to gs://{STATE_BUCKET}/{path}")
+    except Exception as e:
+        print(f"Error archiving GEO probe: {e}")
+
 def answer_chat(state, user_message):
-    """Answer a Google Chat question with ONE Claude call across all services.
+    """Answer a Google Chat question with ONE Gemini call across all services.
 
     Google Chat expects a synchronous reply within ~30 s; one call per
     service would blow that budget. Read-only: does not advance the
@@ -429,17 +519,9 @@ def answer_chat(state, user_message):
         "relevant to the question. Base claims strictly on the data above; say "
         "so when the available windows do not contain the answer."
     )
-    headers = {"x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
-    # 8192, not 1024: adaptive thinking (default on this model) shares the
-    # budget with the visible answer — on hard questions (multi-week trend
-    # summaries) thinking alone exceeded 1024, the response contained no
-    # text block, and the user saw the "Keine Antwort" fallback.
-    data = {"model": "claude-sonnet-5", "max_tokens": 8192, "messages": [{"role": "user", "content": prompt}]}
-    response = requests.post("https://api.anthropic.com/v1/messages", headers=headers, json=data)
-    res_json = response.json()
-    answer = "".join(b["text"] for b in res_json.get("content", []) if b["type"] == "text")
+    answer, diagnostics = call_gemini(prompt)
     if not answer:
-        print(f"Empty chat answer: stop_reason={res_json.get('stop_reason')} error={res_json.get('error')} content_types={[b.get('type') for b in res_json.get('content') or []]}")
+        print(f"Empty chat answer: {diagnostics}")
     return answer or "Keine Antwort erhalten — bitte noch einmal versuchen."
 
 # Slash commands — IDs must match the command configuration in the
@@ -627,6 +709,10 @@ def log_intelligence_webhook(request):
         # Weekly digest: read-only overview from the archive, always posted.
         weekly_digest(state)
         return "OK", 200
+    if (body or {}).get("mode") == "geo":
+        # Weekly LLM-visibility probe: does any assistant name Hyca Heat?
+        geo_report()
+        return "OK", 200
 
     # Scheduled mode (hourly): per-service check, archive, advance cursor.
     # Posts to the space ONLY on severe problems — routine observations
@@ -639,7 +725,7 @@ def log_intelligence_webhook(request):
         archive_logs(service, logs)
         update_daily_stats(service, logs)
         processed, stats = preprocess_logs(logs)
-        is_noteworthy, report, new_baseline = analyze_with_claude(service, processed, stats, s_state)
+        is_noteworthy, report, new_baseline = analyze_with_gemini(service, processed, stats, s_state)
         state["services"][service].update({"last_timestamp": latest_ts, "baseline_summary": new_baseline})
         if is_noteworthy:
             combined_reports.append(f"*Service: {service}*\n{report}")

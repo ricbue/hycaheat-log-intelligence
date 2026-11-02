@@ -4,7 +4,7 @@ An LLM-based monitoring system for Cloud Run request logs: a single Cloud
 Function (~500 lines of Python, `main.py`) that checks four production
 services hourly, alerts to Google Chat only when human action is required,
 posts a weekly trend digest, and doubles as an interactive chat bot you can
-ask about the logs. Analysis is done by the Claude API; everything
+ask about the logs. Analysis is done by Gemini on Vertex AI; everything
 quantitative (log windows, counters, aggregation) is computed
 deterministically in code.
 
@@ -28,9 +28,9 @@ Cloud Run services                    GCP project premium-gear-486210-f2
 │  weekly (Mon 07:00 Berlin) ─► digest from archive       │
 │  Google Chat events ────────► interactive Q&A + cmds    │
 └──────────┬──────────────────────────────┬───────────────┘
-           │ Claude API                   │
+           │ Vertex AI (ADC)              │
            ▼                              ▼
-   claude-sonnet-5              GCS state bucket
+   gemini-3.8-flash             GCS state bucket
    (structured output)            state/   intelligence_state.json
            │                      logs/    raw JSONL archive (90d rotation)
            ▼                      stats/   per-day aggregates (kept forever)
@@ -64,7 +64,7 @@ Every hour, per service:
      Each line carries timestamp, status, **response size**, URL, and user
      agent. Response size matters: it distinguishes a real file from the SPA
      fallback document a catch-all serves for any probed path.
-4. **Analyze with Claude** (`claude-sonnet-5`). The prompt contains the
+4. **Analyze with Gemini** (`gemini-3.8-flash`). The prompt contains the
    mode, the service's baseline summary, the human standing instructions,
    STATS, LOGS — and, crucially, the *data contract* (what LOGS does and
    doesn't contain) plus the alerting policy. Structured output (JSON
@@ -104,10 +104,19 @@ accumulated baselines provide the narrative context. Each digest is also
 archived to `gs://<bucket>/digests/YYYY-MM-DD.md` (kept forever — the
 long-term record of how traffic and error patterns develop).
 
+## The LLM-visibility probe
+
+Weekly (Mon 06:30, `mode: geo`) the function asks ChatGPT, Claude, Gemini
+and Grok category questions that don't name Hyca Heat, with and without web
+search, and posts a scorecard (mentions / citations / brand correctness,
+delta vs. last week) — counted in code, with a Gemini-written note on which
+competitors are recommended instead. Answers go to `geo/` in the bucket
+(kept forever). Details: README, `geo_probe.py`.
+
 ## The chat bot
 
 The same function is registered as a Google Chat app ("LogBot"). Mentions
-are answered synchronously (Chat allows ~30 s, so one Claude call spans all
+are answered synchronously (Chat allows ~30 s, so one Gemini call spans all
 services and all per-service I/O runs in a thread pool — sequential
 fetching took 27–29 s and kept grazing the deadline; a full per-service
 analysis takes ~100 s and is therefore delegated to the Scheduler job via

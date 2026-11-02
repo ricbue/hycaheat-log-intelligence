@@ -4,3 +4,4 @@ google-cloud-storage
 functions-framework
 google-auth
 google-cloud-scheduler
+anthropic>=1.15

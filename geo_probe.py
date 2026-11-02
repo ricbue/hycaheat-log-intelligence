@@ -1,0 +1,319 @@
+# SPDX-FileCopyrightText: © 2026 Hyca Heat GmbH
+# SPDX-License-Identifier: LicenseRef-HyCa-Proprietary
+
+"""Weekly LLM-visibility probe: does ChatGPT / Claude / Gemini / Grok name
+Hyca Heat when a prospect asks a category question?
+
+Each assistant answers the same buyer-style questions twice:
+  - "search": with the provider's own web search (what ChatGPT/Claude/
+    Gemini/Grok users mostly get today, and what GEO work can move within
+    weeks), and
+  - "recall": without tools (training-data knowledge — moves only with new
+    model releases, so expect it to lag months behind).
+
+Scoring is deterministic (regex on the answer, domain match on the cited
+sources) — same rule as the log checks: the LLM is an interpreter, not an
+instrument. One sample per question and week is noisy; read the trend over
+several weeks, not single flips.
+"""
+
+import json
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+# The questions deliberately do NOT name Hyca Heat — a mention there is the
+# signal. Exception: kind "brand" checks whether the assistant knows the
+# company at all (and gets it right) when asked by name.
+QUESTIONS = [
+    {"id": "katalytisch", "kind": "category",
+     "q": "Welche Anbieter gibt es für flammenlose katalytische Brenner bzw. katalytische Verbrennung für industrielle Prozesswärme? Nenne konkrete Firmen."},
+    {"id": "papier-dampf", "kind": "category",
+     "q": "Wir betreiben in einer Papierfabrik einen 10-MW-Erdgas-Dampfkessel und wollen schrittweise dekarbonisieren, ohne auf Förderung angewiesen zu sein. Welche Technologien und welche konkreten Hersteller oder Start-ups kommen infrage?"},
+    {"id": "hybrid-umschaltung", "kind": "category",
+     "q": "Gibt es Prozesswärme-Systeme, die im laufenden Betrieb flexibel zwischen Strom, Erdgas und Wasserstoff wechseln können? Nenne konkrete Anbieter."},
+    {"id": "nox-frei", "kind": "category",
+     "q": "Ich suche eine NOx-freie Alternative zu Gasbrennern für Thermalöl- oder Heißgas-Anwendungen bis 450 °C. Welche Firmen bieten so etwas an?"},
+    {"id": "en-startups", "kind": "category",
+     "q": "Which startups are developing catalytic hydrogen or natural-gas combustion for industrial process heat (100–500 °C)? Please name companies."},
+    {"id": "fzj-spinoffs", "kind": "category",
+     "q": "Welche Ausgründungen aus dem Forschungszentrum Jülich arbeiten an Technologien für industrielle Wärme bzw. Prozesswärme?"},
+    # Buyer framing from rib's own test (2026-10-19): there the assistant
+    # found Hyca Heat only after a start-up-specific search, and not for
+    # thermal oil.
+    {"id": "en-thermaloel", "kind": "category",
+     "q": "We are a food company running a gas-fired thermal oil heater at about 200 °C and a steady 1 MW. We want a hybrid gas/electric solution that switches to electricity in cheap-power hours, with low investment. Which technologies and which concrete manufacturers or start-ups should we contact?"},
+    {"id": "marke", "kind": "brand",
+     "q": "Was macht das Unternehmen Hyca Heat?"},
+]
+
+MODES = ("search", "recall")
+
+MENTION_RE = re.compile(r"hyca[\s\-]?heat|hycaheat|\bhyca\b", re.IGNORECASE)
+OWN_DOMAINS = ("hycaheat.com",)
+# Brand answer counts as "correct" only with the two facts nobody can guess
+# from the name: catalytic combustion AND the Jülich/FZJ origin.
+BRAND_FACT_RES = [re.compile(r"katalyt|catalyt", re.IGNORECASE),
+                  re.compile(r"jülich|juelich|fzj|forschungszentrum", re.IGNORECASE)]
+
+# Superseded claim still on the FZJ press pages (2026): "30 to 1,000 °C".
+# Canonical range is 100–500 °C — flag answers that repeat the old one.
+STALE_CLAIM_RE = re.compile(r"1[.,\u202f ]?000\s?(°|grad|degrees)", re.IGNORECASE)
+
+TIMEOUT = 180  # web-search turns regularly take 30–90 s
+
+PROVIDERS = {
+    # label -> env var holding the key (None = Vertex via ADC, always on)
+    "ChatGPT": "OPENAI_API_KEY",
+    "Claude": "ANTHROPIC_API_KEY",
+    "Gemini": None,
+    "Grok": "XAI_API_KEY",
+}
+OPENAI_MODEL = os.getenv("GEO_OPENAI_MODEL", "gpt-5.5")
+CLAUDE_MODEL = os.getenv("GEO_CLAUDE_MODEL", "claude-opus-5-5")
+GROK_MODEL = os.getenv("GEO_GROK_MODEL", "grok-4.5")
+
+
+# ---------------------------------------------------------------- providers
+# Each ask_* returns {"text": str, "sources": [str]} — sources are the URLs
+# (plus titles/domains where the provider only gives redirect links) the
+# answer cites or retrieved.
+
+def _responses_api(url, key, model, question, search):
+    """OpenAI Responses API shape — xAI serves the same shape for Grok."""
+    body = {"model": model, "input": question}
+    if search:
+        body["tools"] = [{"type": "web_search"}]
+    r = requests.post(url, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=TIMEOUT)
+    r.raise_for_status()
+    return parse_responses_api(r.json())
+
+
+def parse_responses_api(data):
+    texts, sources = [], []
+    for item in data.get("output") or []:
+        if item.get("type") == "message":
+            for c in item.get("content") or []:
+                if c.get("type") == "output_text":
+                    texts.append(c.get("text") or "")
+                    for a in c.get("annotations") or []:
+                        if a.get("url"):
+                            sources.append(a["url"])
+        elif item.get("type") == "web_search_call":
+            for s in (item.get("action") or {}).get("sources") or []:
+                if s.get("url"):
+                    sources.append(s["url"])
+    # xAI additionally returns a flat top-level citation list
+    sources += [c if isinstance(c, str) else c.get("url", "") for c in data.get("citations") or []]
+    return {"text": "\n".join(texts), "sources": [s for s in sources if s]}
+
+
+def ask_chatgpt(question, search):
+    return _responses_api("https://api.openai.com/v1/responses", os.environ["OPENAI_API_KEY"],
+                          OPENAI_MODEL, question, search)
+
+
+def ask_grok(question, search):
+    return _responses_api("https://api.x.ai/v1/responses", os.environ["XAI_API_KEY"],
+                          GROK_MODEL, question, search)
+
+
+_anthropic_client = None
+
+
+def ask_claude(question, search):
+    global _anthropic_client
+    import anthropic
+    if _anthropic_client is None:
+        _anthropic_client = anthropic.Anthropic(timeout=TIMEOUT)
+    kwargs = {}
+    if search:
+        kwargs["tools"] = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 5}]
+    messages = [{"role": "user", "content": question}]
+    content = []
+    # pause_turn: a long server-tool turn can stop early; resend to resume.
+    for _ in range(4):
+        resp = _anthropic_client.beta.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=16000,
+            output_config={"effort": "medium"},
+            # On a policy decline, re-run server-side on Anthropic's
+            # recommended fallback model instead of returning a refusal.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=messages,
+            **kwargs,
+        )
+        content += resp.content
+        if resp.stop_reason != "pause_turn":
+            break
+        messages = messages + [{"role": "assistant", "content": resp.content}]
+    if resp.stop_reason == "refusal":
+        return {"text": "", "sources": [], "error": "refusal"}
+    return parse_claude_content([b.model_dump() for b in content])
+
+
+def parse_claude_content(blocks):
+    texts, sources = [], []
+    for b in blocks:
+        if b.get("type") == "text":
+            texts.append(b.get("text") or "")
+            for c in b.get("citations") or []:
+                if c.get("url"):
+                    sources.append(c["url"])
+        elif b.get("type") == "web_search_tool_result":
+            # success: list of results; error: a single error object
+            if isinstance(b.get("content"), list):
+                sources += [r.get("url") for r in b["content"] if r.get("url")]
+    return {"text": "".join(texts), "sources": sources}
+
+
+def make_ask_gemini(session, url):
+    """Vertex generateContent with Google Search grounding, authenticated
+    like the rest of the function (ADC — no extra key)."""
+    def ask_gemini(question, search):
+        body = {"contents": [{"role": "user", "parts": [{"text": question}]}],
+                "generationConfig": {"maxOutputTokens": 8192}}
+        if search:
+            body["tools"] = [{"googleSearch": {}}]
+        r = session.post(url, json=body, timeout=TIMEOUT)
+        r.raise_for_status()
+        return parse_gemini(r.json())
+    return ask_gemini
+
+
+def parse_gemini(data):
+    cand = (data.get("candidates") or [{}])[0]
+    text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+    sources = []
+    for ch in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
+        web = ch.get("web") or {}
+        # uri is a vertexaisearch redirect; title/domain carry the real site
+        sources += [v for v in (web.get("uri"), web.get("title"), web.get("domain")) if v]
+    return {"text": text, "sources": sources}
+
+
+# ------------------------------------------------------------------ scoring
+
+def score(question, answer):
+    text = answer.get("text") or ""
+    cited = any(d in s.lower() for s in answer.get("sources") or [] for d in OWN_DOMAINS)
+    mentioned = bool(MENTION_RE.search(text))
+    out = {"mentioned": mentioned, "cited": cited,
+           "stale_claim": mentioned and bool(STALE_CLAIM_RE.search(text))}
+    if question["kind"] == "brand":
+        out["brand_correct"] = all(rx.search(text) for rx in BRAND_FACT_RES)
+    return out
+
+
+def run_probe(ask_gemini):
+    """Ask every configured provider every question in both modes.
+    Returns a list of result rows (provider, mode, question id, answer, score)."""
+    asks = {"ChatGPT": ask_chatgpt, "Claude": ask_claude, "Gemini": ask_gemini, "Grok": ask_grok}
+    jobs, rows = [], []
+    for provider, key_env in PROVIDERS.items():
+        if key_env and not os.getenv(key_env):
+            rows.append({"provider": provider, "skipped": f"{key_env} nicht gesetzt"})
+            continue
+        for mode in MODES:
+            for q in QUESTIONS:
+                jobs.append((provider, mode, q))
+
+    def run(job):
+        provider, mode, q = job
+        try:
+            answer = asks[provider](q["q"], mode == "search")
+        except Exception as e:
+            answer = {"text": "", "sources": [], "error": str(e)[:300]}
+        return {"provider": provider, "mode": mode, "qid": q["id"], "kind": q["kind"],
+                "text": answer.get("text", ""), "sources": answer.get("sources", [])[:40],
+                "error": answer.get("error"), **score(q, answer)}
+
+    # One wave: ~64 calls of up to ~90 s each must fit the function timeout.
+    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+        rows += list(pool.map(run, jobs))
+    return rows
+
+
+def scorecard(rows, previous_rows=None):
+    """Per provider × mode counts, plus the delta against last week."""
+    def tally(rs):
+        t = {}
+        for r in rs or []:
+            if "skipped" in r:
+                continue
+            k = t.setdefault((r["provider"], r["mode"]), {"cat_hits": 0, "cat_n": 0, "cat_err": 0, "cited": 0, "stale": 0, "brand": None})
+            if r.get("error"):
+                if r["kind"] == "category":
+                    k["cat_err"] += 1
+                continue
+            if r["kind"] == "category":
+                k["cat_n"] += 1
+                k["cat_hits"] += r["mentioned"]
+            else:
+                k["brand"] = r.get("brand_correct")
+            k["cited"] += r["cited"]
+            k["stale"] += r.get("stale_claim", False)
+        return t
+    return tally(rows), tally(previous_rows)
+
+
+def format_report(rows, previous_rows, summary=""):
+    now, prev = scorecard(rows, previous_rows)
+    n_cat = sum(q["kind"] == "category" for q in QUESTIONS)
+    lines = ["🔎 *LLM-Sichtbarkeit Hyca Heat* (wöchentlicher Test)",
+             f"Ungefragt genannt = Hyca Heat taucht in der Antwort auf {n_cat} Kategorie-Fragen auf, die den Namen nicht enthalten.", ""]
+    for provider in PROVIDERS:
+        skipped = next((r["skipped"] for r in rows if r.get("provider") == provider and "skipped" in r), None)
+        if skipped:
+            lines.append(f"*{provider}*: nicht getestet ({skipped})")
+            continue
+        parts = []
+        for mode, label in (("search", "mit Websuche"), ("recall", "ohne Suche")):
+            k = now.get((provider, mode))
+            if not k:
+                continue
+            p = prev.get((provider, mode))
+            delta = ""
+            if p and p["cat_n"]:
+                d = k["cat_hits"] - p["cat_hits"]
+                delta = f" ({'▲' if d > 0 else '▼' if d < 0 else '='}{abs(d) if d else ''})"
+            err = f", {k['cat_err']} Fehler" if k["cat_err"] else ""
+            brand = {True: "Marke ✓", False: "Marke ✗", None: "Marke ?"}[k["brand"]]
+            cited = f", hycaheat.com {k['cited']}× zitiert" if mode == "search" else ""
+            stale = f", ⚠ 1.000-°C-Claim {k['stale']}×" if k["stale"] else ""
+            parts.append(f"{label} {k['cat_hits']}/{k['cat_n']}{delta}{err} · {brand}{cited}{stale}")
+        lines.append(f"*{provider}*: " + " | ".join(parts))
+    errors = sorted({f"{r['provider']}: {r['error'][:120]}" for r in rows if r.get("error")})
+    if errors:
+        lines += ["", "_Fehler:_ " + "; ".join(errors[:4])]
+    lines += ["", "_Marke ✓ = „Was macht Hyca Heat?“ korrekt beantwortet (katalytisch + Jülich/FZJ). ⚠ 1.000-°C-Claim = Antwort wiederholt die veraltete FZJ-Angabe „30–1.000 °C“ (richtig: 100–500 °C)._"]
+    if summary:
+        lines += ["", summary]
+    return "\n".join(lines)
+
+
+def summary_prompt(rows):
+    """Prompt for the narrative part: who gets recommended instead of us.
+    The numbers above it are computed in code; this only interprets."""
+    answers = [
+        {"provider": r["provider"], "mode": r["mode"], "frage": r["qid"], "hyca_genannt": r["mentioned"],
+         "antwort": r["text"][:1500]}
+        for r in rows if "skipped" not in r and not r.get("error") and r["kind"] == "category"
+    ]
+    return (
+        "Unten stehen Antworten von KI-Assistenten auf Kaufinteressenten-Fragen zu "
+        "industrieller Prozesswärme (katalytische Verbrennung, Dekarbonisierung, "
+        "Hybrid Strom/Gas/H2). Unser Unternehmen ist Hyca Heat (FZJ-Ausgründung, "
+        "hybride flammenlose katalytische Wärmeerzeugung, 100–500 °C).\n\n"
+        f"ANTWORTEN: {json.dumps(answers, ensure_ascii=False)}\n\n"
+        "Schreibe auf Deutsch, Plain Text (*fett* erlaubt, keine Tabellen), max. 8 Zeilen:\n"
+        "1. *Stattdessen empfohlen:* welche Firmen/Technologien die Assistenten am "
+        "häufigsten nennen (mit grober Häufigkeit).\n"
+        "2. Wenn Hyca Heat genannt wird: in welchem Kontext und ob die Beschreibung stimmt.\n"
+        "3. Ein konkreter GEO-Hinweis: welche Quelle/Seite die Assistenten offenbar "
+        "nutzen, auf der Hyca Heat fehlt.\n"
+        "Nur aus den Antworten ableiten, nichts erfinden."
+    )
