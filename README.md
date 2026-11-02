@@ -60,13 +60,11 @@ model grid:
 
 Baseline 2026-11-02 (Claude + Gemini, 3 samples with search): Technik
 0/54, Anbieter 13/42, only on "katalytisch", "Start-ups" and "FZJ
-spin-offs"; hybrid thermal oil / steam and Schwachgas 0. Note: the Gemini
-*app* named Hyca for `v-thermaloel` (also in an incognito window, logged
-out), gemini-3.8-flash via API never did (0/6, with and without a German
-search region). Its search queries are mostly vendor names it already knows
-plus exact phrases ("hybrider Thermalölerhitzer"), so hycaheat.com never comes
-up. The app uses a larger model with more searches. Set `GEO_GEMINI_MODEL` to
-the largest Gemini the project can reach.
+spin-offs"; hybrid thermal oil / steam and Schwachgas 0. Search runs as a German buyer: location Köln/DE for Claude and ChatGPT web
+search, de-DE + Cologne coordinates for Gemini. It matters: for
+`v-thermaloel`, gemini-3.5-flash (the free Gemini app's model) named Hyca
+0/3 without a location and 2/3 with it, which matches what rib saw in the
+app (also incognito, logged out).
 
 Every answer that mentions Hyca is also checked for outdated claims
 ("30–1,000 °C", "Heizdrähte"). Two questions are rib's real prompts verbatim
@@ -106,7 +104,7 @@ gcloud scheduler jobs run log-intelligence-geo --project=premium-gear-486210-f2 
 
 Model overrides: `GEO_OPENAI_MODEL` (default `gpt-5.5`), `GEO_CLAUDE_MODEL`
 (`claude-opus-5-5`), `GEO_GROK_MODEL` (`grok-4.5`), `GEO_GEMINI_MODEL`
-(defaults to `VERTEX_MODEL`). Edit `QUESTIONS` in `geo_probe.py` to change
+(`gemini-3.5-flash`, the free Gemini app's model). Edit `QUESTIONS` in `geo_probe.py` to change
 the catalogue — keep ids stable, the week-over-week delta is per provider/mode.
 
 ## Deployment

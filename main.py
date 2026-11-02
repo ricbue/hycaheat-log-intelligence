@@ -468,7 +468,7 @@ def geo_report():
     """Weekly LLM-visibility probe (see geo_probe.py): ask ChatGPT, Claude,
     Gemini and Grok category questions, score Hyca-Heat mentions in code,
     post the scorecard and archive every answer to geo/YYYY-MM-DD.json."""
-    gemini_url = VERTEX_URL.replace(f"/models/{VERTEX_MODEL}:", f"/models/{os.getenv('GEO_GEMINI_MODEL', VERTEX_MODEL)}:")
+    gemini_url = VERTEX_URL.replace(f"/models/{VERTEX_MODEL}:", f"/models/{os.getenv('GEO_GEMINI_MODEL', 'gemini-3.5-flash')}:")
     rows = geo_probe.run_probe(geo_probe.make_ask_gemini(vertex_session(), gemini_url))
 
     previous = None

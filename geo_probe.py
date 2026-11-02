@@ -107,6 +107,12 @@ OUTDATED_RES = {
 
 TIMEOUT = 180  # web-search turns regularly take 30–90 s
 
+# Search as a German buyer would. It matters: gemini-3.5-flash (the free
+# Gemini app's model) named Hyca for v-thermaloel 0/3 without a location and
+# 2/3 with Cologne/de-DE (2026-11-02), matching what rib saw in the app.
+SEARCH_CITY, SEARCH_REGION, SEARCH_COUNTRY = "Köln", "Nordrhein-Westfalen", "DE"
+SEARCH_LATLNG = {"latitude": 50.94, "longitude": 6.96}
+
 PROVIDERS = {
     # label -> env var holding the key (None = Vertex via ADC, always on)
     "ChatGPT": "OPENAI_API_KEY",
@@ -124,11 +130,16 @@ GROK_MODEL = os.getenv("GEO_GROK_MODEL", "grok-4.5")
 # (plus titles/domains where the provider only gives redirect links) the
 # answer cites or retrieved.
 
-def _responses_api(url, key, model, question, search):
-    """OpenAI Responses API shape — xAI serves the same shape for Grok."""
+def _responses_api(url, key, model, question, search, located=False):
+    """OpenAI Responses API shape — xAI serves the same shape for Grok
+    (without user_location, so only OpenAI gets one)."""
     body = {"model": model, "input": question}
     if search:
-        body["tools"] = [{"type": "web_search"}]
+        tool = {"type": "web_search"}
+        if located:
+            tool["user_location"] = {"type": "approximate", "city": SEARCH_CITY,
+                                     "region": SEARCH_REGION, "country": SEARCH_COUNTRY}
+        body["tools"] = [tool]
     r = requests.post(url, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=TIMEOUT)
     r.raise_for_status()
     return parse_responses_api(r.json())
@@ -155,7 +166,7 @@ def parse_responses_api(data):
 
 def ask_chatgpt(question, search):
     return _responses_api("https://api.openai.com/v1/responses", os.environ["OPENAI_API_KEY"],
-                          OPENAI_MODEL, question, search)
+                          OPENAI_MODEL, question, search, located=True)
 
 
 def ask_grok(question, search):
@@ -173,7 +184,10 @@ def ask_claude(question, search):
         _anthropic_client = anthropic.Anthropic(timeout=TIMEOUT)
     kwargs = {}
     if search:
-        kwargs["tools"] = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 5}]
+        kwargs["tools"] = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 5,
+                            "user_location": {"type": "approximate", "city": SEARCH_CITY,
+                                              "region": SEARCH_REGION, "country": SEARCH_COUNTRY,
+                                              "timezone": "Europe/Berlin"}}]
     messages = [{"role": "user", "content": question}]
     content = []
     # pause_turn: a long server-tool turn can stop early; resend to resume.
@@ -221,6 +235,7 @@ def make_ask_gemini(session, url):
                 "generationConfig": {"maxOutputTokens": 8192}}
         if search:
             body["tools"] = [{"googleSearch": {}}]
+            body["toolConfig"] = {"retrievalConfig": {"languageCode": "de-DE", "latLng": SEARCH_LATLNG}}
         r = session.post(url, json=body, timeout=TIMEOUT)
         r.raise_for_status()
         return parse_gemini(r.json())
