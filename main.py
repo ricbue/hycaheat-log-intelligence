@@ -468,7 +468,13 @@ def geo_report():
     """Weekly LLM-visibility probe (see geo_probe.py): ask ChatGPT, Claude,
     Gemini and Grok category questions, score Hyca-Heat mentions in code,
     post the scorecard and archive every answer to geo/YYYY-MM-DD.json."""
-    gemini_url = VERTEX_URL.replace(f"/models/{VERTEX_MODEL}:", f"/models/{os.getenv('GEO_GEMINI_MODEL', 'gemini-3.5-flash')}:")
+    # Newest model of each provider, so the trend shows what buyers get
+    # from current assistants. Always the global endpoint: gemini-4-argon is
+    # not served in europe-west4/us-central1, and the probe sends no log data
+    # (unlike the hourly analysis, which VERTEX_LOCATION may keep in the EU).
+    gemini_model = os.getenv("GEO_GEMINI_MODEL", "gemini-4-argon")
+    gemini_url = (f"https://aiplatform.googleapis.com/v1/projects/{VERTEX_PROJECT}/locations/global"
+                  f"/publishers/google/models/{gemini_model}:generateContent")
     rows = geo_probe.run_probe(geo_probe.make_ask_gemini(vertex_session(), gemini_url))
 
     previous = None

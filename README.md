@@ -104,7 +104,8 @@ gcloud scheduler jobs run log-intelligence-geo --project=premium-gear-486210-f2 
 
 Model overrides: `GEO_OPENAI_MODEL` (default `gpt-5.5`), `GEO_CLAUDE_MODEL`
 (`claude-opus-5-5`), `GEO_GROK_MODEL` (`grok-4.5`), `GEO_GEMINI_MODEL`
-(`gemini-3.5-flash`, the free Gemini app's model). Edit `QUESTIONS` in `geo_probe.py` to change
+(`gemini-4-argon`, always via the global endpoint). Rule: newest model per
+provider; a model change shows up as a step in the trend, so note it. Edit `QUESTIONS` in `geo_probe.py` to change
 the catalogue — keep ids stable, the week-over-week delta is per provider/mode.
 
 ## Deployment
