@@ -12,7 +12,7 @@ deterministically in code.
 
 ```
 Cloud Run services                    GCP project premium-gear-486210-f2
-  hycaheat-website-prod ─┐            (tco-* live in project "hyboid",
+  hycaheat-web-prod ─────┐            (tco-* live in project "hyboid",
   hycaheat-configurator ─┤            read cross-project)
   tco-frontend-prod ─────┤
   tco-backend-prod ──────┘

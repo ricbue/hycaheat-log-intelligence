@@ -2,7 +2,7 @@
 
 Automated monitoring and analysis of the Cloud Run request logs using
 Gemini on Vertex AI — plus an interactive Google Chat bot to ask questions about the
-logs. Monitored services: hycaheat-website-prod and
+logs. Monitored services: hycaheat-web-prod and
 hycaheat-configurator-prod (project premium-gear-486210-f2) plus the TCO
 simulator tco.hyca.app (tco-frontend-prod / tco-backend-prod, read
 cross-project from GCP project `hyboid`).

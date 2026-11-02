@@ -51,12 +51,16 @@ CHAT_CERTS_URL = f"https://www.googleapis.com/service_accounts/v1/metadata/x509/
 # project "hyboid"; the identically named tco-* services in the main
 # project were shut down.
 SERVICES = {
-    "hycaheat-website-prod": PROJECT_ID,
+    # The Astro relaunch serves hycaheat.com since 2026-10-30 from its own
+    # service; hycaheat-website-prod (old React site) gets no traffic since.
+    "hycaheat-web-prod": PROJECT_ID,
     "hycaheat-configurator-prod": PROJECT_ID,
     "tco-frontend-prod": "hyboid",
     "tco-backend-prod": "hyboid",
 }
 # Claude-SearchBot = the crawler behind Claude's web search index.
+# Renamed services: new name -> old name (state migration, see the hourly loop).
+PREDECESSORS = {"hycaheat-web-prod": "hycaheat-website-prod"}
 LLM_BOTS = ["GPTBot", "ClaudeBot", "Claude-SearchBot", "Googlebot", "CCBot", "PerplexityBot", "OAI-SearchBot", "Applebot", "Bytespider",
             # user-triggered AI fetchers — an AI product retrieving a page for a live answer
             "ChatGPT-User", "Claude-User", "Claude-Web", "GoogleAgent-URLContext", "Perplexity-User", "Meta-ExternalAgent", "DuckAssistBot"]
@@ -430,7 +434,7 @@ def weekly_digest(state):
         "Traffic-Niveau und -Trend, Fehlerbild (welche 404/5xx relevant sind, was "
         "Rauschen ist), sonstige Auffälligkeiten. Kompakt und lesbar — ein Digest, "
         "kein Daten-Dump.\n"
-        "Crawler-/Bot-Aktivität nur für hycaheat-website-prod berichten (für die "
+        "Crawler-/Bot-Aktivität nur für hycaheat-web-prod berichten (für die "
         "anderen Services irrelevant). Dort einen eigenen GEO-Abschnitt: Zugriffe "
         "auf llms.txt und facts.md (geo_file_hits) mit User-Agents ausweisen und "
         "dabei echte AI-Crawler/-Agents (GPTBot, ClaudeBot, PerplexityBot, "
@@ -749,7 +753,12 @@ def log_intelligence_webhook(request):
     # accumulate in the baselines and surface in the weekly digest.
     combined_reports = []
     for service in SERVICES:
-        s_state = state["services"].get(service, {"last_timestamp": None, "baseline_summary": "No baseline established yet.", "human_instructions": ""})
+        # setdefault, not get: the update below needs the entry to exist for
+        # a newly added service. A renamed service inherits its predecessor's
+        # standing instructions (the known-benign scanner list).
+        s_state = state["services"].setdefault(service, {
+            "last_timestamp": None, "baseline_summary": "No baseline established yet.",
+            "human_instructions": state["services"].get(PREDECESSORS.get(service), {}).get("human_instructions", "")})
         logs, latest_ts = get_logs(service, lookback_hours=24, start_from=s_state["last_timestamp"])
         if not logs: continue
         archive_logs(service, logs)
