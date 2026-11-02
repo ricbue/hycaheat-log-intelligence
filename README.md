@@ -60,9 +60,13 @@ model grid:
 
 Baseline 2026-11-02 (Claude + Gemini, 3 samples with search): Technik
 0/54, Anbieter 13/42, only on "katalytisch", "Start-ups" and "FZJ
-spin-offs"; hybrid thermal oil / steam and Schwachgas 0. Note: rib's Gemini
-*app* named Hyca for `v-thermaloel`, the API with Search grounding did not;
-the apps add personalization and their own retrieval.
+spin-offs"; hybrid thermal oil / steam and Schwachgas 0. Note: the Gemini
+*app* named Hyca for `v-thermaloel` (also in an incognito window, logged
+out), gemini-3.8-flash via API never did (0/6, with and without a German
+search region). Its search queries are mostly vendor names it already knows
+plus exact phrases ("hybrider Thermalölerhitzer"), so hycaheat.com never comes
+up. The app uses a larger model with more searches. Set `GEO_GEMINI_MODEL` to
+the largest Gemini the project can reach.
 
 Every answer that mentions Hyca is also checked for outdated claims
 ("30–1,000 °C", "Heizdrähte"). Two questions are rib's real prompts verbatim
