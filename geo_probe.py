@@ -45,22 +45,40 @@ QUESTIONS = [
     # thermal oil.
     {"id": "en-thermaloel", "kind": "category",
      "q": "We are a food company running a gas-fired thermal oil heater at about 200 °C and a steady 1 MW. We want a hybrid gas/electric solution that switches to electricity in cheap-power hours, with low investment. Which technologies and which concrete manufacturers or start-ups should we contact?"},
+    # rib's two real-world prompts (2026-11-02), verbatim. "technik" asks for
+    # a technology, not vendors — the realistic first question, and the one
+    # where no vendor got named. "anbieter" is the follow-up; with web search
+    # it named Hyca Heat first, with hycaheat.com as the most-cited source.
+    {"id": "de-thermaloel-technik", "kind": "category",
+     "q": "Ich bin Energiemanager in einem Betrieb, der Lebensmittel herstellt. Wir wollen unsere Energiekosten möglichst reduzieren, auf jeden Fall unabhängiger von Gas werden und CO2 reduzieren. Wir haben einen Thermalölerhitzer mit 1 MW Leistung. Welche Technologie soll ich nutzen?"},
+    {"id": "de-thermaloel-anbieter", "kind": "category",
+     "q": "Welche Anbieter gibt es für hybride Thermalölerhitzer (Strom/Gas)?"},
     {"id": "marke", "kind": "brand",
      "q": "Was macht das Unternehmen Hyca Heat?"},
 ]
 
 MODES = ("search", "recall")
+# Samples per question: one answer per week is a coin flip. Recall only moves
+# with model releases, so one sample is enough there.
+SAMPLES = {"search": int(os.getenv("GEO_SAMPLES_SEARCH", "3")), "recall": 1}
 
-MENTION_RE = re.compile(r"hyca[\s\-]?heat|hycaheat|\bhyca\b", re.IGNORECASE)
-OWN_DOMAINS = ("hycaheat.com",)
+# "Clean H2eat" = working title until the 2026 founding; older press uses it.
+MENTION_RE = re.compile(r"hyca[\s\-]?heat|hycaheat|\bhyca\b|clean[\s\-]?h2eat", re.IGNORECASE)
+OWN_DOMAINS = ("hycaheat.com", "hyeat.com")
+# The research-credibility route: are the FZJ/FAU sources that vouch for the
+# technology among the pages the assistant retrieved?
+CREDIBILITY_DOMAINS = ("fz-juelich.de", "fau.de")
 # Brand answer counts as "correct" only with the two facts nobody can guess
 # from the name: catalytic combustion AND the Jülich/FZJ origin.
 BRAND_FACT_RES = [re.compile(r"katalyt|catalyt", re.IGNORECASE),
                   re.compile(r"jülich|juelich|fzj|forschungszentrum", re.IGNORECASE)]
 
 # Superseded claim still on the FZJ press pages (2026): "30 to 1,000 °C".
-# Canonical range is 100–500 °C — flag answers that repeat the old one.
-STALE_CLAIM_RE = re.compile(r"1[.,\u202f ]?000\s?(°|grad|degrees)", re.IGNORECASE)
+# Canonical range is 100–500 °C — flag answers that repeat the old one as a
+# process-temperature *range*. A bare "1,000 °C" is not enough: our own
+# llms.txt says combustion stays "below 1,000 °C".
+_K = r"1[.,\u202f ]?000\s?(°|grad|degrees)"
+STALE_CLAIM_RE = re.compile(rf"30\s?(°\s?c\s?)?(–|-|bis|to)\s?{_K}|(bis|up to)\s(zu\s)?{_K}", re.IGNORECASE)
 
 TIMEOUT = 180  # web-search turns regularly take 30–90 s
 
@@ -197,11 +215,23 @@ def parse_gemini(data):
 
 # ------------------------------------------------------------------ scoring
 
+def domain_of(source):
+    """Bare domain of a source URL; Gemini also yields plain domains/titles."""
+    s = source.lower().strip()
+    host = s.split("://", 1)[1] if "://" in s else s
+    host = host.split("/", 1)[0].split(":", 1)[0]
+    return host.removeprefix("www.") if "." in host and " " not in host else None
+
+
 def score(question, answer):
     text = answer.get("text") or ""
-    cited = any(d in s.lower() for s in answer.get("sources") or [] for d in OWN_DOMAINS)
+    sources = [s.lower() for s in answer.get("sources") or []]
+    cited = any(d in s for s in sources for d in OWN_DOMAINS)
     mentioned = bool(MENTION_RE.search(text))
+    domains = sorted({d for d in map(domain_of, sources) if d and "vertexaisearch" not in d})
     out = {"mentioned": mentioned, "cited": cited,
+           "credibility_cited": any(c in d for d in domains for c in CREDIBILITY_DOMAINS),
+           "domains": domains,
            "stale_claim": mentioned and bool(STALE_CLAIM_RE.search(text))}
     if question["kind"] == "brand":
         out["brand_correct"] = all(rx.search(text) for rx in BRAND_FACT_RES)
@@ -219,20 +249,22 @@ def run_probe(ask_gemini):
             continue
         for mode in MODES:
             for q in QUESTIONS:
-                jobs.append((provider, mode, q))
+                for sample in range(SAMPLES[mode] if q["kind"] == "category" else 1):
+                    jobs.append((provider, mode, q, sample))
 
     def run(job):
-        provider, mode, q = job
+        provider, mode, q, sample = job
         try:
             answer = asks[provider](q["q"], mode == "search")
         except Exception as e:
             answer = {"text": "", "sources": [], "error": str(e)[:300]}
-        return {"provider": provider, "mode": mode, "qid": q["id"], "kind": q["kind"],
+        return {"provider": provider, "mode": mode, "qid": q["id"], "kind": q["kind"], "sample": sample,
                 "text": answer.get("text", ""), "sources": answer.get("sources", [])[:40],
                 "error": answer.get("error"), **score(q, answer)}
 
-    # One wave: ~64 calls of up to ~90 s each must fit the function timeout.
-    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+    # ~160 calls of up to ~90 s each must fit the 900 s function timeout:
+    # 48 workers → ~4 waves. More would mostly trip provider rate limits.
+    with ThreadPoolExecutor(max_workers=max(1, min(48, len(jobs)))) as pool:
         rows += list(pool.map(run, jobs))
     return rows
 
@@ -244,7 +276,7 @@ def scorecard(rows, previous_rows=None):
         for r in rs or []:
             if "skipped" in r:
                 continue
-            k = t.setdefault((r["provider"], r["mode"]), {"cat_hits": 0, "cat_n": 0, "cat_err": 0, "cited": 0, "stale": 0, "brand": None})
+            k = t.setdefault((r["provider"], r["mode"]), {"cat_hits": 0, "cat_n": 0, "cat_err": 0, "cited": 0, "cred": 0, "stale": 0, "brand": None})
             if r.get("error"):
                 if r["kind"] == "category":
                     k["cat_err"] += 1
@@ -255,9 +287,35 @@ def scorecard(rows, previous_rows=None):
             else:
                 k["brand"] = r.get("brand_correct")
             k["cited"] += r["cited"]
+            k["cred"] += r.get("credibility_cited", False)
             k["stale"] += r.get("stale_claim", False)
         return t
     return tally(rows), tally(previous_rows)
+
+
+def per_question(rows):
+    """Hit rate per category question across providers, search mode."""
+    parts = []
+    for q in QUESTIONS:
+        if q["kind"] != "category":
+            continue
+        rs = [r for r in rows if r.get("qid") == q["id"] and r.get("mode") == "search" and not r.get("error")]
+        if rs:
+            parts.append(f"{q['id']} {sum(r['mentioned'] for r in rs)}/{len(rs)}")
+    return " · ".join(parts)
+
+
+def top_domains(rows, n=8):
+    """Domains retrieved most often (once per answer), excluding our own —
+    the third-party pages the assistants actually build their answers on."""
+    counts = {}
+    for r in rows:
+        if r.get("mode") != "search":
+            continue
+        for d in r.get("domains") or []:
+            if not any(o in d for o in OWN_DOMAINS):
+                counts[d] = counts.get(d, 0) + 1
+    return sorted(counts.items(), key=lambda kv: -kv[1])[:n]
 
 
 def format_report(rows, previous_rows, summary=""):
@@ -277,19 +335,25 @@ def format_report(rows, previous_rows, summary=""):
                 continue
             p = prev.get((provider, mode))
             delta = ""
-            if p and p["cat_n"]:
-                d = k["cat_hits"] - p["cat_hits"]
-                delta = f" ({'▲' if d > 0 else '▼' if d < 0 else '='}{abs(d) if d else ''})"
+            if p and p["cat_n"] and k["cat_n"]:
+                # Percentage points: n moves with SAMPLES and the catalogue.
+                d = round(100 * (k["cat_hits"] / k["cat_n"] - p["cat_hits"] / p["cat_n"]))
+                delta = f" ({'▲' if d > 0 else '▼' if d < 0 else '='}{f'{abs(d)} pp' if d else ''})"
             err = f", {k['cat_err']} Fehler" if k["cat_err"] else ""
             brand = {True: "Marke ✓", False: "Marke ✗", None: "Marke ?"}[k["brand"]]
-            cited = f", hycaheat.com {k['cited']}× zitiert" if mode == "search" else ""
+            cited = f", hycaheat.com {k['cited']}× / FZJ-FAU {k['cred']}× als Quelle" if mode == "search" else ""
             stale = f", ⚠ 1.000-°C-Claim {k['stale']}×" if k["stale"] else ""
             parts.append(f"{label} {k['cat_hits']}/{k['cat_n']}{delta}{err} · {brand}{cited}{stale}")
-        lines.append(f"*{provider}*: " + " | ".join(parts))
+        if parts:
+            lines.append(f"*{provider}*: " + " | ".join(parts))
+    lines += ["", "*Pro Frage* (mit Websuche, alle Anbieter): " + per_question(rows)]
+    top = top_domains(rows)
+    if top:
+        lines.append("*Meistgenutzte Quellen* (mit Websuche): " + ", ".join(f"{d} {n}×" for d, n in top))
     errors = sorted({f"{r['provider']}: {r['error'][:120]}" for r in rows if r.get("error")})
     if errors:
         lines += ["", "_Fehler:_ " + "; ".join(errors[:4])]
-    lines += ["", "_Marke ✓ = „Was macht Hyca Heat?“ korrekt beantwortet (katalytisch + Jülich/FZJ). ⚠ 1.000-°C-Claim = Antwort wiederholt die veraltete FZJ-Angabe „30–1.000 °C“ (richtig: 100–500 °C)._"]
+    lines += ["", f"_Suche: {SAMPLES['search']} Antworten pro Frage. Marke ✓ = „Was macht Hyca Heat?“ korrekt beantwortet (katalytisch + Jülich/FZJ). FZJ-FAU = fz-juelich.de oder fau.de unter den abgerufenen Quellen. ⚠ 1.000-°C-Claim = Antwort wiederholt die veraltete FZJ-Angabe „30–1.000 °C“ (richtig: 100–500 °C)._"]
     if summary:
         lines += ["", summary]
     return "\n".join(lines)
@@ -300,8 +364,9 @@ def summary_prompt(rows):
     The numbers above it are computed in code; this only interprets."""
     answers = [
         {"provider": r["provider"], "mode": r["mode"], "frage": r["qid"], "hyca_genannt": r["mentioned"],
-         "antwort": r["text"][:1500]}
-        for r in rows if "skipped" not in r and not r.get("error") and r["kind"] == "category"
+         "quellen": r.get("domains", [])[:15], "antwort": r["text"][:1500]}
+        # First sample only: the narrative needs breadth, not repeats.
+        for r in rows if "skipped" not in r and not r.get("error") and r["kind"] == "category" and not r.get("sample")
     ]
     return (
         "Unten stehen Antworten von KI-Assistenten auf Kaufinteressenten-Fragen zu "
@@ -313,7 +378,8 @@ def summary_prompt(rows):
         "1. *Stattdessen empfohlen:* welche Firmen/Technologien die Assistenten am "
         "häufigsten nennen (mit grober Häufigkeit).\n"
         "2. Wenn Hyca Heat genannt wird: in welchem Kontext und ob die Beschreibung stimmt.\n"
-        "3. Ein konkreter GEO-Hinweis: welche Quelle/Seite die Assistenten offenbar "
-        "nutzen, auf der Hyca Heat fehlt.\n"
+        "3. Ein konkreter GEO-Hinweis: welche Quelle/Seite (siehe 'quellen') die "
+        "Assistenten nutzen, auf der Hyca Heat fehlt.\n"
+        "4. Bei de-thermaloel-technik: wird überhaupt ein Hersteller genannt, oder nur Technologien?\n"
         "Nur aus den Antworten ableiten, nichts erfinden."
     )

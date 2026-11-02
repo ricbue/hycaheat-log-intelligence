@@ -47,7 +47,7 @@ alerting — and is written to be shareable on its own.
 
 Server logs show whether AI crawlers *fetch* hycaheat.com; they cannot show
 whether assistants *recommend* Hyca Heat. `geo_probe.py` asks ChatGPT,
-Claude, Gemini and Grok (via their APIs) six buyer-style category questions
+Claude, Gemini and Grok (via their APIs) nine buyer-style category questions
 that do **not** name Hyca Heat, plus one brand question ("Was macht Hyca
 Heat?"), each twice: with the provider's web search and without tools
 (training-data recall only). Scheduler job `log-intelligence-geo` runs it
@@ -57,6 +57,18 @@ Mondays 06:30 Berlin (`{"mode": "geo"}`), 30 min before the log digest.
   among the cited/retrieved sources, and for the brand question both
   "katalytisch" and "Jülich/FZJ" in the answer. Gemini only writes the short
   "who gets recommended instead" narrative under the numbers.
+- Two questions are rib's real prompts verbatim (`de-thermaloel-technik`:
+  "which technology?", no vendors asked; `de-thermaloel-anbieter`: "which
+  vendors?"). The gap between them is the core GEO question: Hyca gets named
+  when vendors are asked for, not yet when a technology is.
+- With web search each category question is asked 3× (`GEO_SAMPLES_SEARCH`)
+  and the hit rate is reported; deltas are in percentage points.
+- Sources: every retrieved domain is stored per answer; the report lists the
+  most-used third-party domains and how often fz-juelich.de / fau.de were
+  retrieved (the research-credibility route).
+- The real outcome is tracked in the log stats, not the probe: visits from
+  AI assistants (`ai_referrals`, by referer or `utm_source`, with landing
+  page) appear in the GEO section of the weekly digest.
 - Every answer is archived to `gs://<bucket>/geo/YYYY-MM-DD.json` (kept
   forever) — read it to see *what* each assistant says about the category.
 - One sample per question per week is noisy — read trends over weeks.

@@ -61,6 +61,20 @@ LLM_BOTS = ["GPTBot", "ClaudeBot", "Googlebot", "CCBot", "PerplexityBot", "OAI-S
             "ChatGPT-User", "Claude-User", "Claude-Web", "GoogleAgent-URLContext", "Perplexity-User", "Meta-ExternalAgent", "DuckAssistBot"]
 # GEO files whose access we track per user agent (only served by the website)
 GEO_FILES = ["llms.txt", "facts.md"]
+# Visitors who clicked through from an AI assistant — the outcome GEO is for.
+# Matched on the referer and on utm_source (ChatGPT appends
+# ?utm_source=chatgpt.com; some apps send no referer at all).
+AI_REFERRERS = {"chatgpt.com": "ChatGPT", "chat.openai.com": "ChatGPT", "perplexity.ai": "Perplexity",
+                "claude.ai": "Claude", "gemini.google.com": "Gemini", "copilot.microsoft.com": "Copilot",
+                "grok.com": "Grok", "chat.mistral.ai": "Mistral", "chat.deepseek.com": "DeepSeek"}
+
+def ai_referrer(hr):
+    """Assistant name if the request came from an AI chat app, else None."""
+    ref, url = (hr.get("referer") or "").lower(), (hr.get("requestUrl") or "").lower()
+    for domain, name in AI_REFERRERS.items():
+        if domain in ref or f"utm_source={domain}" in url:
+            return name
+    return None
 
 def load_state():
     try:
@@ -176,7 +190,7 @@ def update_daily_stats(service_name, logs):
             continue
         hr = entry.get("httpRequest", {})
         status, ua, url = hr.get("status"), hr.get("userAgent") or "", hr.get("requestUrl") or ""
-        d = by_day.setdefault(day, {"total": 0, "status_codes": {}, "bot_hits": {}, "geo_file_hits": 0})
+        d = by_day.setdefault(day, {"total": 0, "status_codes": {}, "bot_hits": {}, "geo_file_hits": 0, "ai_referrals": {}})
         d["total"] += 1
         d["status_codes"][str(status)] = d["status_codes"].get(str(status), 0) + 1
         for bot in LLM_BOTS:
@@ -185,6 +199,9 @@ def update_daily_stats(service_name, logs):
                 break
         if any(gf in url for gf in GEO_FILES):
             d["geo_file_hits"] += 1
+        ai = ai_referrer(hr)
+        if ai:
+            d["ai_referrals"][ai] = d["ai_referrals"].get(ai, 0) + 1
     if not by_day:
         return
     try:
@@ -201,6 +218,9 @@ def update_daily_stats(service_name, logs):
             for k, v in add["bot_hits"].items():
                 cur["bot_hits"][k] = cur["bot_hits"].get(k, 0) + v
             cur["geo_file_hits"] = cur.get("geo_file_hits", 0) + add["geo_file_hits"]
+            cur.setdefault("ai_referrals", {})
+            for k, v in add["ai_referrals"].items():
+                cur["ai_referrals"][k] = cur["ai_referrals"].get(k, 0) + v
             blob.upload_from_string(json.dumps(cur))
     except Exception as e:
         print(f"Error updating daily stats for {service_name}: {e}")
@@ -348,7 +368,7 @@ def analyze_with_gemini(service_name, processed_logs, stats, service_state, user
 def collect_weekly_stats(service_name, days=7):
     """Aggregate the raw-log archive (written by the hourly runs) for the
     last `days` days — full data, unlike the 500-entry live-query cap."""
-    stats = {"total": 0, "daily": {}, "status_codes": {}, "bot_hits": {bot: 0 for bot in LLM_BOTS}, "error_paths": {}, "geo_file_hits": {}}
+    stats = {"total": 0, "daily": {}, "status_codes": {}, "bot_hits": {bot: 0 for bot in LLM_BOTS}, "error_paths": {}, "geo_file_hits": {}, "ai_referrals": {}}
     try:
         client = storage.Client(project=PROJECT_ID)
         bucket = client.lookup_bucket(STATE_BUCKET)
@@ -373,6 +393,12 @@ def collect_weekly_stats(service_name, days=7):
                     if status and status >= 400:
                         key = f"{status} {url.split('?')[0]}"
                         stats["error_paths"][key] = stats["error_paths"].get(key, 0) + 1
+                    ai = ai_referrer(hr)
+                    if ai:
+                        # Landing path per assistant: which page the AI sent them to.
+                        hits = stats["ai_referrals"].setdefault(ai, {})
+                        path = url.split("?")[0].split("://", 1)[-1].split("/", 1)[-1][:80]
+                        hits["/" + path] = hits.get("/" + path, 0) + 1
                     for gf in GEO_FILES:
                         if gf in url:
                             hits = stats["geo_file_hits"].setdefault(gf, {})
@@ -408,7 +434,10 @@ def weekly_digest(state):
         "auf llms.txt und facts.md (geo_file_hits) mit User-Agents ausweisen und "
         "dabei echte AI-Crawler/-Agents (GPTBot, ClaudeBot, PerplexityBot, "
         "GoogleAgent-URLContext, ChatGPT-User …) klar von SEO-Scannern und "
-        "Monitoring-Tools (BuiltWith, TheWebReport, PTST, curl …) trennen."
+        "Monitoring-Tools (BuiltWith, TheWebReport, PTST, curl …) trennen. "
+        "Im selben Abschnitt: Besucher aus KI-Assistenten (ai_referrals: "
+        "Assistent → Landingpage → Anzahl) — das ist das eigentliche GEO-Ergebnis, "
+        "auch wenn es 0 ist ausdrücklich nennen."
     )
     digest, diagnostics = call_gemini(prompt)
     if not digest:
