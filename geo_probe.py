@@ -49,12 +49,15 @@ QUESTIONS = [
      "q": "Wir müssen jetzt einen neuen Prozesswärmeerzeuger kaufen, der später auch mit Wasserstoff laufen soll. Worauf sollten wir achten?"},
     {"id": "t-einbrennofen", "stage": "technik",
      "q": "Wie können wir einen gasbefeuerten Einbrennofen in der Lackiererei elektrifizieren oder hybrid betreiben?"},
-    # Low-calorific gases: catalytic combustion burns lean mixtures a flame
-    # burner can't hold, so this is a niche where Hyca should be named.
+    # Low-calorific gases (Hyca use cases: wood-gasifier syngas, VOC-laden
+    # residual gas): catalytic combustion burns lean mixtures a flame burner
+    # can't hold, so this is a niche where Hyca should be named.
     {"id": "t-schwachgas", "stage": "technik",
      "q": "In unserer Produktion fallen Restgase mit niedrigem Heizwert an, die wir heute abfackeln. Wie können wir diese Schwachgase für unsere Prozesswärme nutzen?"},
-    {"id": "t-klaergas", "stage": "technik",
-     "q": "Unsere Kläranlage erzeugt Klärgas mit schwankendem und teils niedrigem Methangehalt. Wie nutzen wir es am besten für Wärme, statt es abzufackeln?"},
+    {"id": "t-holzgas", "stage": "technik",
+     "q": "Wir betreiben einen Holzvergaser. Das Holzgas hat einen niedrigen Heizwert und enthält Teer. Wie können wir es für unsere Prozesswärme nutzen?"},
+    {"id": "t-voc-abluft", "stage": "technik",
+     "q": "In unserer Produktion entsteht Abluft mit flüchtigen organischen Verbindungen (VOC). Heute reinigen wir sie mit einer thermischen Nachverbrennung, die viel Erdgas braucht. Wie können wir die Energie der VOC stattdessen für Prozesswärme nutzen?"},
     {"id": "v-thermaloel", "stage": "anbieter",
      # rib's real prompt, verbatim
      "q": "Welche Anbieter gibt es für hybride Thermalölerhitzer (Strom/Gas)?"},
@@ -70,7 +73,7 @@ QUESTIONS = [
      # the research-credibility route
      "q": "Welche Ausgründungen aus dem Forschungszentrum Jülich arbeiten an Technologien für industrielle Wärme bzw. Prozesswärme?"},
     {"id": "v-schwachgas", "stage": "anbieter",
-     "q": "Welche Anbieter gibt es für Wärmeerzeuger, die Schwachgase mit sehr niedrigem Heizwert nutzen können, zum Beispiel Deponiegas, Grubengas oder Prozessabgase?"},
+     "q": "Welche Anbieter gibt es für Wärmeerzeuger, die Schwachgase mit niedrigem Heizwert nutzen können, zum Beispiel Holzgas aus Holzvergasern oder VOC-haltige Abluft?"},
 ]
 STAGES = ("technik", "anbieter")
 for _q in QUESTIONS:

@@ -47,13 +47,13 @@ alerting — and is written to be shareable on its own.
 
 Server logs show whether AI crawlers *fetch* hycaheat.com; they cannot show
 whether assistants *recommend* Hyca Heat. `geo_probe.py` asks ChatGPT,
-Claude, Gemini and Grok (via their APIs) 16 German prospect questions that
+Claude, Gemini and Grok (via their APIs) 17 German prospect questions that
 never name Hyca Heat, and reports the hit rate per stage plus a question ×
 model grid:
 
-- **Technik** (9): a problem, no vendor asked for ("1 MW Thermalöl, welche
+- **Technik** (10): a problem, no vendor asked for ("1 MW Thermalöl, welche
   Technologie?", "Netzanschluss reicht nicht", "NOx-Grenzwerte Trockner",
-  Schwachgas/Klärgas …). The hardest stage and the one worth most.
+  Schwachgas, Holzgas, VOC-Abluft …). The hardest stage and the one worth most.
 - **Anbieter** (7): which vendors offer hybrid thermal oil heaters, hybrid
   steam generators, catalytic combustion, low-calorific gas use, alternatives
   to electrode boilers …
@@ -77,7 +77,7 @@ Scheduler job `log-intelligence-geo` runs it Mondays 06:30 Berlin
   sources). Gemini only writes the short narrative under the numbers.
 - With web search each question is asked 3× (`GEO_SAMPLES_SEARCH`), without
   tools once for Anbieter questions only (training data won't name a start-up
-  for a generic problem question). 55 calls per provider and week. Deltas are in percentage points per stage.
+  for a generic problem question). 58 calls per provider and week. Deltas are in percentage points per stage.
 - Sources: every retrieved domain is stored per answer; the report lists the
   most-used third-party domains and how often fz-juelich.de / fau.de were
   retrieved (the research-credibility route).
