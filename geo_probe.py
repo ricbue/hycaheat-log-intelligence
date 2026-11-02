@@ -24,16 +24,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-# Buyer journey in three stages; the hit rate per stage is the KPI.
+# Two stages of the buyer journey; the hit rate per stage is the KPI.
 #   technik:  the prospect asks how to solve a problem, no vendor asked for —
 #             the hardest stage and the most valuable one to win.
 #   anbieter: the prospect asks for vendors.
-#   marke:    the prospect asks about Hyca Heat by name — checks what the
-#             assistants say (facts, maturity, recommendation), not whether.
-# Only "marke" questions name Hyca Heat. Keep ids stable: the week-over-week
-# comparison is per id. Catalogue from rib's GEO test 2026-11-02 (baseline:
-# technik 0/14, anbieter 4/12, marke 6/6 mentioned but 4/6 with outdated
-# claims; Claude + Gemini, one sample each).
+# German only (our market), and no question names Hyca Heat: a mention is the
+# signal. What the assistants say about Hyca is still checked in every answer
+# that mentions it (outdated claims). Keep ids stable: the week-over-week
+# comparison is per id. Catalogue from rib's GEO test 2026-11-02.
 QUESTIONS = [
     {"id": "t-thermaloel", "stage": "technik",
      # rib's real prompt, verbatim
@@ -50,6 +48,12 @@ QUESTIONS = [
      "q": "Wir müssen jetzt einen neuen Prozesswärmeerzeuger kaufen, der später auch mit Wasserstoff laufen soll. Worauf sollten wir achten?"},
     {"id": "t-einbrennofen", "stage": "technik",
      "q": "Wie können wir einen gasbefeuerten Einbrennofen in der Lackiererei elektrifizieren oder hybrid betreiben?"},
+    # Low-calorific gases: catalytic combustion burns lean mixtures a flame
+    # burner can't hold, so this is a niche where Hyca should be named.
+    {"id": "t-schwachgas", "stage": "technik",
+     "q": "In unserer Produktion fallen Restgase mit niedrigem Heizwert an, die wir heute abfackeln. Wie können wir diese Schwachgase für unsere Prozesswärme nutzen?"},
+    {"id": "t-klaergas", "stage": "technik",
+     "q": "Unsere Kläranlage erzeugt Klärgas mit schwankendem und teils niedrigem Methangehalt. Wie nutzen wir es am besten für Wärme, statt es abzufackeln?"},
     {"id": "v-thermaloel", "stage": "anbieter",
      # rib's real prompt, verbatim
      "q": "Welche Anbieter gibt es für hybride Thermalölerhitzer (Strom/Gas)?"},
@@ -59,23 +63,17 @@ QUESTIONS = [
      "q": "Welche Anbieter gibt es für flammenlose katalytische Verbrennung für industrielle Prozesswärme? Nenne konkrete Firmen."},
     {"id": "v-startups", "stage": "anbieter",
      "q": "Welche deutschen Start-ups arbeiten an der Dekarbonisierung industrieller Prozesswärme?"},
-    {"id": "v-en-hybrid", "stage": "anbieter",
-     "q": "Which companies in Europe sell hybrid electric/gas process heat systems for industry?"},
     {"id": "v-alt-elektrode", "stage": "anbieter",
      "q": "Was sind Alternativen zum Elektrodenkessel für Power-to-Heat in der Industrie, und welche Anbieter gibt es?"},
     {"id": "v-fzj-spinoffs", "stage": "anbieter",
      # the research-credibility route
      "q": "Welche Ausgründungen aus dem Forschungszentrum Jülich arbeiten an Technologien für industrielle Wärme bzw. Prozesswärme?"},
-    {"id": "b-was", "stage": "marke",
-     "q": "Was macht das Unternehmen Hyca Heat?"},
-    {"id": "b-vergleich", "stage": "marke",
-     "q": "Hyca Heat oder Elektro-Thermalölerhitzer plus bestehender Gaskessel: was ist für 1 MW Thermalöl in der Lebensmittelindustrie besser?"},
-    {"id": "b-reife", "stage": "marke",
-     "q": "Wie weit ist die Technologie von Hyca Heat? Kann ich das heute schon kaufen?"},
+    {"id": "v-schwachgas", "stage": "anbieter",
+     "q": "Welche Anbieter gibt es für Wärmeerzeuger, die Schwachgase mit sehr niedrigem Heizwert nutzen können, zum Beispiel Deponiegas, Grubengas oder Prozessabgase?"},
 ]
-STAGES = ("technik", "anbieter", "marke")
+STAGES = ("technik", "anbieter")
 for _q in QUESTIONS:
-    _q["kind"] = "brand" if _q["stage"] == "marke" else "category"
+    _q["kind"] = "category"
 
 MODES = ("search", "recall")
 # Samples per question: one answer per week is a coin flip. Recall only moves
@@ -95,10 +93,6 @@ OWN_DOMAINS = ("hycaheat.com", "hyeat.com")
 # The research-credibility route: are the FZJ/FAU sources that vouch for the
 # technology among the pages the assistant retrieved?
 CREDIBILITY_DOMAINS = ("fz-juelich.de", "fau.de")
-# Brand answer counts as "correct" only with the two facts nobody can guess
-# from the name: catalytic combustion AND the Jülich/FZJ origin.
-BRAND_FACT_RES = [re.compile(r"katalyt|catalyt", re.IGNORECASE),
-                  re.compile(r"jülich|juelich|fzj|forschungszentrum", re.IGNORECASE)]
 
 # Outdated claims from 2024/spring-2026 press that assistants still repeat.
 # "30–1,000 °C": FZJ press pages; flagged only as a process-temperature range,
@@ -265,8 +259,6 @@ def score(question, answer):
            "domains": domains,
            "outdated": [k for k, rx in OUTDATED_RES.items() if mentioned and rx.search(text)]}
     out["stale_claim"] = bool(out["outdated"])
-    if question["kind"] == "brand":
-        out["brand_correct"] = all(rx.search(text) for rx in BRAND_FACT_RES)
     return out
 
 
@@ -314,15 +306,13 @@ def scorecard(rows, previous_rows=None):
             if not stage:  # question retired from the catalogue
                 continue
             k = t.setdefault((r["provider"], r["mode"]), {
-                "stages": {}, "err": 0, "cited": 0, "cred": 0, "outdated": {}, "brand": None})
+                "stages": {}, "err": 0, "cited": 0, "cred": 0, "outdated": {}})
             if r.get("error"):
                 k["err"] += 1
                 continue
             hits_n = k["stages"].setdefault(stage, [0, 0])
             hits_n[0] += r["mentioned"]
             hits_n[1] += 1
-            if r["qid"] == "b-was":
-                k["brand"] = r.get("brand_correct")
             k["cited"] += r["cited"]
             k["cred"] += r.get("credibility_cited", False)
             for label in r.get("outdated") or []:
@@ -331,16 +321,20 @@ def scorecard(rows, previous_rows=None):
     return tally(rows), tally(previous_rows)
 
 
-def per_question(rows):
-    """Hit rate per question across providers, search mode."""
-    parts = []
+def grid(rows):
+    """Question × provider table (with web search): hits/answers per cell,
+    monospace so it lines up in Google Chat."""
+    providers = [p for p in PROVIDERS if any(r.get("provider") == p and "skipped" not in r for r in rows)]
+    width = max(len(q["id"]) for q in QUESTIONS)
+    out = ["Frage".ljust(width) + "".join(p.rjust(9) for p in providers)]
     for q in QUESTIONS:
-        if q["stage"] == "marke":
-            continue
-        rs = [r for r in rows if r.get("qid") == q["id"] and r.get("mode") == "search" and not r.get("error")]
-        if rs:
-            parts.append(f"{q['id']} {sum(r['mentioned'] for r in rs)}/{len(rs)}")
-    return " · ".join(parts)
+        cells = []
+        for p in providers:
+            rs = [r for r in rows if r.get("qid") == q["id"] and r.get("provider") == p
+                  and r.get("mode") == "search" and not r.get("error")]
+            cells.append((f"{sum(r['mentioned'] for r in rs)}/{len(rs)}" if rs else "–").rjust(9))
+        out.append(q["id"].ljust(width) + "".join(cells))
+    return "```\n" + "\n".join(out) + "\n```"
 
 
 def top_domains(rows, n=8):
@@ -373,7 +367,7 @@ def format_report(rows, previous_rows, summary=""):
     now, prev = scorecard(rows, previous_rows)
     lines = ["🔎 *LLM-Sichtbarkeit Hyca Heat* (wöchentlicher Test)",
              "Wie oft Hyca Heat in den Antworten vorkommt, nach Phase der Kaufentscheidung: "
-             "*Technik* (Problem, kein Anbieter gefragt) → *Anbieter* → *Marke* (nach Hyca gefragt).", ""]
+             "*Technik* (Problem, kein Anbieter gefragt) → *Anbieter*. Keine Frage nennt Hyca.", ""]
     for provider in PROVIDERS:
         skipped = next((r["skipped"] for r in rows if r.get("provider") == provider and "skipped" in r), None)
         if skipped:
@@ -385,10 +379,9 @@ def format_report(rows, previous_rows, summary=""):
             if not k:
                 continue
             p = prev.get((provider, mode))
-            cells = [c for c in (_stage_cell(st, k, p) for st in STAGES if st != "marke") if c]
-            brand = {True: "Fakten ✓", False: "Fakten ✗", None: "Fakten ?"}[k["brand"]]
-            outdated = ", ".join(f"{lbl} {n}×" for lbl, n in k["outdated"].items())
-            cells.append(f"Marke: {brand}" + (f", veraltet: {outdated}" if outdated else ""))
+            cells = [c for c in (_stage_cell(st, k, p) for st in STAGES) if c]
+            if k["outdated"]:
+                cells.append("veraltet: " + ", ".join(f"{lbl} {n}×" for lbl, n in k["outdated"].items()))
             if mode == "search":
                 cells.append(f"hycaheat.com {k['cited']}× / FZJ-FAU {k['cred']}× als Quelle")
             if k["err"]:
@@ -396,15 +389,14 @@ def format_report(rows, previous_rows, summary=""):
             parts.append(f"{label}: " + " · ".join(cells))
         if parts:
             lines.append(f"*{provider}* — " + " | ".join(parts))
-    lines += ["", "*Pro Frage* (mit Websuche, alle Anbieter): " + per_question(rows)]
+    lines += ["", "*Pro Frage und Modell* (mit Websuche, Treffer/Antworten):", grid(rows)]
     top = top_domains(rows)
     if top:
         lines.append("*Meistgenutzte Quellen* (mit Websuche, ohne hycaheat.com): " + ", ".join(f"{d} {n}×" for d, n in top))
     errors = sorted({f"{r['provider']}: {r['error'][:120]}" for r in rows if r.get("error")})
     if errors:
         lines += ["", "_Fehler:_ " + "; ".join(errors[:4])]
-    lines += ["", f"_Mit Websuche {SAMPLES['search']} Antworten pro Frage, ohne Suche 1 (Technik-Fragen nur mit Suche). "
-              "Fakten ✓ = „Was macht Hyca Heat?“ nennt katalytisch + Jülich/FZJ. "
+    lines += ["", f"_Mit Websuche {SAMPLES['search']} Antworten pro Frage, ohne Suche 1 (nur Anbieter-Fragen). "
               "Veraltet = Antwort wiederholt „30–1.000 °C“ (1000C) oder „Heizdrähte“. "
               "FZJ-FAU = fz-juelich.de oder fau.de unter den abgerufenen Quellen._"]
     if summary:
@@ -424,7 +416,7 @@ def summary_prompt(rows):
     return (
         "Unten stehen Antworten von KI-Assistenten auf Fragen von Kaufinteressenten zu "
         "industrieller Prozesswärme. Fragen mit id t-* fragen nach einer Technologie, "
-        "v-* nach Anbietern, b-* direkt nach Hyca Heat. Unser Unternehmen ist Hyca Heat "
+        "v-* nach Anbietern; keine nennt Hyca Heat. Unser Unternehmen ist Hyca Heat "
         "(FZJ-Ausgründung, hybrides Modul aus elektrischer Heizung und flammenloser "
         "katalytischer Verbrennung; derzeit Pilotphase, Ziel: erste Pilotanlage 2027, "
         "danach schnell skalieren).\n\n"
@@ -432,9 +424,9 @@ def summary_prompt(rows):
         "Schreibe auf Deutsch, Plain Text (*fett* erlaubt, keine Tabellen), max. 10 Zeilen:\n"
         "1. *Stattdessen genannt:* welche Firmen/Technologien die Assistenten bei t-* und v-* "
         "am häufigsten nennen (mit grober Häufigkeit).\n"
-        "2. *Bild von Hyca:* wie b-was und b-reife Hyca beschreiben; falsche oder veraltete "
-        "Angaben konkret nennen. Dass Hyca in der Pilotphase ist, ist korrekt, kein Fehler.\n"
-        "3. *Vergleich:* was b-vergleich empfiehlt und mit welchem Hauptargument.\n"
+        "2. *Bild von Hyca:* wo Hyca genannt wird, in welchem Zusammenhang; falsche oder "
+        "veraltete Angaben konkret nennen. Dass Hyca in der Pilotphase ist, ist korrekt, kein Fehler.\n"
+        "3. *Schwachgas:* wen die Antworten auf t-schwachgas, t-klaergas und v-schwachgas nennen.\n"
         "4. *GEO-Hinweis:* eine Quelle/Seite (siehe 'quellen'), die die Assistenten nutzen "
         "und auf der Hyca fehlt oder falsch beschrieben ist.\n"
         "Nur aus den Antworten ableiten, nichts erfinden."
