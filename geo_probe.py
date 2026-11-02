@@ -20,6 +20,7 @@ several weeks, not single flips.
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -236,7 +237,13 @@ def make_ask_gemini(session, url):
         if search:
             body["tools"] = [{"googleSearch": {}}]
             body["toolConfig"] = {"retrievalConfig": {"languageCode": "de-DE", "latLng": SEARCH_LATLNG}}
-        r = session.post(url, json=body, timeout=TIMEOUT)
+        # Vertex answers 429 (token-per-minute quota) already at ~10
+        # parallel grounded calls; back off instead of losing the sample.
+        for attempt in range(4):
+            r = session.post(url, json=body, timeout=TIMEOUT)
+            if r.status_code != 429:
+                break
+            time.sleep(20 * (attempt + 1))
         r.raise_for_status()
         return parse_gemini(r.json())
     return ask_gemini
