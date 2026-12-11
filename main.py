@@ -2,6 +2,7 @@ import os
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
 import requests
 from google.auth.transport import requests as google_auth_requests
 from google.cloud import logging as cloud_logging
@@ -41,6 +42,37 @@ LLM_BOTS = ["GPTBot", "ClaudeBot", "Googlebot", "CCBot", "PerplexityBot", "OAI-S
             "ChatGPT-User", "Claude-User", "Claude-Web", "GoogleAgent-URLContext", "Perplexity-User", "Meta-ExternalAgent", "DuckAssistBot"]
 # GEO files whose access we track per user agent (only served by the website)
 GEO_FILES = ["llms.txt", "facts.md"]
+# Own hosts — referers from these are internal navigation / asset loads.
+OWN_HOSTS = ("hycaheat.com", "hyeat.com", "hyca.app", "run.app")
+# host/utm substring -> source label. The LinkedIn apps often send no
+# web referer but "android-app://com.linkedin.android/" or go via lnkd.in.
+SOURCE_ALIASES = [("linkedin", "linkedin"), ("lnkd.in", "linkedin"), ("google", "google"), ("bing", "bing"),
+                  ("duckduckgo", "duckduckgo"), ("chatgpt", "chatgpt"), ("openai", "chatgpt"),
+                  ("perplexity", "perplexity"), ("t.co", "x"), ("x.com", "x"), ("twitter", "x"),
+                  ("facebook", "facebook"), ("xing", "xing")]
+
+def traffic_source(hr):
+    """External traffic source of a request, or None for direct/internal hits.
+
+    utm_source in the request URL wins over the Referer header (apps and
+    privacy settings often strip the referer). Known sources are normalized
+    (lnkd.in, com.linkedin.android -> "linkedin"); other external hosts are
+    returned as-is so new sources show up too."""
+    query = parse_qs(urlparse(hr.get("requestUrl") or "").query)
+    utm = (query.get("utm_source") or [""])[0].strip().lower()
+    host = ""
+    if not utm:
+        ref = hr.get("referer") or ""
+        host = (urlparse(ref).netloc or "").lower().split(":")[0].removeprefix("www.")
+        if not host or host.endswith(OWN_HOSTS):
+            return None
+    raw = utm or host
+    for needle, label in SOURCE_ALIASES:
+        # dotted needles are domains: match the host or a subdomain only,
+        # so "t.co" does not catch microsoft.com
+        if (raw == needle or raw.endswith("." + needle)) if "." in needle else needle in raw:
+            return label
+    return raw[:60]
 
 def load_state():
     try:
@@ -119,7 +151,7 @@ def archive_logs(service_name, logs):
 
 def preprocess_logs(logs):
     processed = []
-    stats = {"total_count": len(logs), "status_codes": {}, "bot_hits": {bot: 0 for bot in LLM_BOTS}}
+    stats = {"total_count": len(logs), "status_codes": {}, "bot_hits": {bot: 0 for bot in LLM_BOTS}, "referrers": {}}
     # A few example lines per status code: without them a ratio shift
     # (e.g. a 301 spike) shows up in STATS but can't be root-caused.
     status_samples = {}
@@ -133,11 +165,17 @@ def preprocess_logs(logs):
                 stats["bot_hits"][bot] += 1
                 is_bot = True; break
         is_geo_file = any(gf in url for gf in GEO_FILES)
+        source = traffic_source(hr)
+        if source:
+            stats["referrers"][source] = stats["referrers"].get(source, 0) + 1
         status_samples[status] = status_samples.get(status, 0) + 1
-        if is_bot or is_geo_file or (status and status >= 400) or status_samples[status] <= 3:
+        if is_bot or is_geo_file or source or (status and status >= 400) or status_samples[status] <= 3:
             # responseSize distinguishes a real file from the SPA fallback
             # document a catch-all serves for any probed path (200 or 206).
-            processed.append({"t": entry.get("timestamp"), "s": status, "b": hr.get("responseSize"), "u": url, "ua": ua})
+            row = {"t": entry.get("timestamp"), "s": status, "b": hr.get("responseSize"), "u": url, "ua": ua}
+            if source:
+                row["src"] = source
+            processed.append(row)
     return processed, stats
 
 def update_daily_stats(service_name, logs):
@@ -156,7 +194,7 @@ def update_daily_stats(service_name, logs):
             continue
         hr = entry.get("httpRequest", {})
         status, ua, url = hr.get("status"), hr.get("userAgent") or "", hr.get("requestUrl") or ""
-        d = by_day.setdefault(day, {"total": 0, "status_codes": {}, "bot_hits": {}, "geo_file_hits": 0})
+        d = by_day.setdefault(day, {"total": 0, "status_codes": {}, "bot_hits": {}, "geo_file_hits": 0, "referrers": {}})
         d["total"] += 1
         d["status_codes"][str(status)] = d["status_codes"].get(str(status), 0) + 1
         for bot in LLM_BOTS:
@@ -165,6 +203,9 @@ def update_daily_stats(service_name, logs):
                 break
         if any(gf in url for gf in GEO_FILES):
             d["geo_file_hits"] += 1
+        source = traffic_source(hr)
+        if source:
+            d["referrers"][source] = d["referrers"].get(source, 0) + 1
     if not by_day:
         return
     try:
@@ -181,6 +222,9 @@ def update_daily_stats(service_name, logs):
             for k, v in add["bot_hits"].items():
                 cur["bot_hits"][k] = cur["bot_hits"].get(k, 0) + v
             cur["geo_file_hits"] = cur.get("geo_file_hits", 0) + add["geo_file_hits"]
+            refs = cur.setdefault("referrers", {})
+            for k, v in add["referrers"].items():
+                refs[k] = refs.get(k, 0) + v
             blob.upload_from_string(json.dumps(cur))
     except Exception as e:
         print(f"Error updating daily stats for {service_name}: {e}")
@@ -294,7 +338,7 @@ def analyze_with_claude(service_name, processed_logs, stats, service_state, user
 def collect_weekly_stats(service_name, days=7):
     """Aggregate the raw-log archive (written by the hourly runs) for the
     last `days` days — full data, unlike the 500-entry live-query cap."""
-    stats = {"total": 0, "daily": {}, "status_codes": {}, "bot_hits": {bot: 0 for bot in LLM_BOTS}, "error_paths": {}, "geo_file_hits": {}}
+    stats = {"total": 0, "daily": {}, "status_codes": {}, "bot_hits": {bot: 0 for bot in LLM_BOTS}, "error_paths": {}, "geo_file_hits": {}, "referrers": {}}
     try:
         client = storage.Client(project=PROJECT_ID)
         bucket = client.lookup_bucket(STATE_BUCKET)
@@ -319,6 +363,9 @@ def collect_weekly_stats(service_name, days=7):
                     if status and status >= 400:
                         key = f"{status} {url.split('?')[0]}"
                         stats["error_paths"][key] = stats["error_paths"].get(key, 0) + 1
+                    source = traffic_source(hr)
+                    if source:
+                        stats["referrers"][source] = stats["referrers"].get(source, 0) + 1
                     for gf in GEO_FILES:
                         if gf in url:
                             hits = stats["geo_file_hits"].setdefault(gf, {})
@@ -329,6 +376,7 @@ def collect_weekly_stats(service_name, days=7):
         print(f"Error collecting weekly stats for {service_name}: {e}")
     stats["error_paths"] = dict(sorted(stats["error_paths"].items(), key=lambda kv: -kv[1])[:15])
     stats["bot_hits"] = {b: c for b, c in stats["bot_hits"].items() if c}
+    stats["referrers"] = dict(sorted(stats["referrers"].items(), key=lambda kv: -kv[1])[:15])
     return stats
 
 def weekly_digest(state):
@@ -354,7 +402,10 @@ def weekly_digest(state):
         "auf llms.txt und facts.md (geo_file_hits) mit User-Agents ausweisen und "
         "dabei echte AI-Crawler/-Agents (GPTBot, ClaudeBot, PerplexityBot, "
         "GoogleAgent-URLContext, ChatGPT-User …) klar von SEO-Scannern und "
-        "Monitoring-Tools (BuiltWith, TheWebReport, PTST, curl …) trennen."
+        "Monitoring-Tools (BuiltWith, TheWebReport, PTST, curl …) trennen.\n"
+        "Externe Traffic-Quellen (referrers: utm_source, sonst Referer-Host; "
+        "z. B. linkedin, google, chatgpt) kurz nennen, wenn vorhanden — "
+        "besonders LinkedIn, weil wir dort Beiträge pushen."
     )
     headers = {"x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}
     data = {"model": "claude-sonnet-5", "max_tokens": 2048, "messages": [{"role": "user", "content": prompt}]}
@@ -402,7 +453,7 @@ def answer_chat(state, user_message):
             f"BASELINE: {s_state['baseline_summary']}\n"
             f"STANDING INSTRUCTIONS: {s_state.get('human_instructions') or 'None'}\n"
             f"LAST-24H STATS: {json.dumps(stats)}\n"
-            f"LAST-24H LOG SAMPLE (bots, errors, GEO files + a few lines per status code): {json.dumps(processed[:30])}\n"
+            f"LAST-24H LOG SAMPLE (bots, errors, GEO files, external referrals + a few lines per status code): {json.dumps(processed[:30])}\n"
             f"DAILY STATS (per-day aggregates, last ~3 weeks): {json.dumps(daily)}"
         )
     digest_block = "\n\n".join(f"--- Wochenübersicht {d} ---\n{t}" for d, t in digests) or "None archived yet."
@@ -421,7 +472,10 @@ def answer_chat(state, user_message):
         "(up to 500 most recent requests) only for what is happening right "
         "now. Answer directly and concisely for a Google Chat message "
         "(plain text, *bold* allowed, no markdown tables). Only mention services "
-        "relevant to the question. Base claims strictly on the data above; say "
+        "relevant to the question. For questions about where visitors came "
+        "from (e.g. a LinkedIn post), use the 'referrers' counts (utm_source, "
+        "else external Referer host) in the stats; referrers were only "
+        "tracked from 2026-12-11 on, so older days have none. Base claims strictly on the data above; say "
         "so when the available windows do not contain the answer."
     )
     headers = {"x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"}

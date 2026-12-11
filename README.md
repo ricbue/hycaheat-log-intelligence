@@ -14,6 +14,11 @@ alerting — and is written to be shareable on its own.
 ## Features
 
 - **LLM bot tracking:** GPTBot, ClaudeBot, PerplexityBot, Googlebot, …
+- **Traffic-source tracking:** counts external referrals per source
+  (`utm_source` first, else the Referer host; LinkedIn incl. `lnkd.in` and
+  the LinkedIn app is normalized to `linkedin`) in hourly, daily and weekly
+  stats — e.g. "wie viele Besucher kamen heute über LinkedIn?". Tracked
+  since 2026-12-11; the weekly digest also reads it from the raw-log archive.
 - **Chat with your logs:** mention the bot in Google Chat ("welche AI-Crawler
   waren heute da?") — answers from the last 24 h of raw request logs, per-day
   aggregates (~3 weeks, for trend questions like "wie war die Bot-Aktivität
